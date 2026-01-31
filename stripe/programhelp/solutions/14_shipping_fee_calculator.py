@@ -1,7 +1,10 @@
 """
 Stripe Interview: Shipping Fee Calculator
 
-Problem (from programhelp.net VO):
+Source: https://programhelp.net/en/vo/stripe-vo-round-1-review/
+        https://programhelp.net/en/vo/stripe-vo-preparation-reflection-amp-real-world-questions/
+
+Problem:
 Given an order with items (each having country, product_type, quantity) and a 
 price table (nested map: country -> product -> unit_cost), calculate total shipping fee.
 
@@ -17,7 +20,6 @@ Follow-ups:
 
 Time: 30-40 minutes
 Focus: Nested data structures, clean lookups, extensibility
-Sources: https://programhelp.net/vo/stripe-vo-round-1-review/
 
 =============================================================================
 TEST CASES

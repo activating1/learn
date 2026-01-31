@@ -1,6 +1,8 @@
 """
 Stripe Interview: Grid Black Square Counter (2x2 Submatrix Analysis)
 
+Source: https://programhelp.net/en/oa/stripe/stripe-oa-real-exam-questions-sharing/
+
 Problem:
 Given a grid with rows and cols, and coordinates of black squares,
 count how many 2x2 submatrices contain exactly 0, 1, 2, 3, or 4 black squares.

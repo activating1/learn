@@ -1,6 +1,8 @@
 """
 Stripe Interview: Account Balance / Debt Settlement
 
+Source: https://programhelp.net/en/vo/stripe-sde-interview-experience-guide/
+
 Problem:
 Simulate account transactions, calculate the final balance of each account,
 and optimize the number of transactions needed to settle all debts.

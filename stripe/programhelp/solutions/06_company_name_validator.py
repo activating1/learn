@@ -1,6 +1,8 @@
 """
 Stripe Interview: Atlas Company Name Validator
 
+Source: https://programhelp.net/en/oa/stripe-oa-interview-questions-experience/
+
 Problem:
 Given a company name string, determine whether it is valid according to Stripe's rules.
 

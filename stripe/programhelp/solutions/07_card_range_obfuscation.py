@@ -1,6 +1,8 @@
 """
 Stripe Interview: Card Range Obfuscation
 
+Source: https://programhelp.net/en/oa/stripe-oa-interview-questions-experience/
+
 Problem:
 You are given a list of credit card number ranges represented as [start, end].
 For security reasons, you must output obfuscated ranges, replacing digits with "X"

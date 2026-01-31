@@ -1,6 +1,9 @@
 """
 Stripe Interview: Brazil Receivables Aggregation
 
+Source: https://programhelp.net/en/vo/stripe-vo-real-coding-2/
+        (Part 1: Parse transaction CSV and calculate user fees)
+
 Problem:
 Stripe in Brazil must register customer transactions with the central bank as
 aggregated units per day (receivables). 
@@ -517,113 +520,144 @@ class ReceivableService:
 # =============================================================================
 # Test Cases
 # =============================================================================
+#
+# if __name__ == "__main__":
+#     print("=" * 60)
+#     print("PART 1: Transaction Aggregation")
+#     print("=" * 60)
+#
+#     # Test case 1
+#     input1 = """customer_id,merchant_id,payout_date,card_type,amount
+# cust1,merchantA,2021-12-30,Visa,150
+# cust2,merchantA,2021-12-30,Visa,200
+# cust3,merchantB,2021-12-31,MasterCard,300
+# cust4,merchantA,2021-12-30,Visa,50"""
+#
+#     print("Input:")
+#     print(input1)
+#     print("\nOutput:")
+#     result1 = solve_part1(input1)
+#
+#     # Verify aggregation
+#     assert "merchantA,Visa,2021-12-30,400" in result1
+#     assert "merchantB,MasterCard,2021-12-31,300" in result1
+#     print("\n✓ Test case 1 passed")
+#
+#     # Test case 2: Multiple card types for same merchant
+#     input2 = """customer_id,merchant_id,payout_date,card_type,amount
+# cust1,merchantA,2021-12-29,MasterCard,50
+# cust2,merchantA,2021-12-29,Visa,150
+# cust3,merchantB,2021-12-31,Visa,300
+# cust4,merchantB,2021-12-29,MasterCard,200"""
+#
+#     print("\n" + "-" * 40)
+#     print("Test case 2:")
+#     print("Input:")
+#     print(input2)
+#     print("\nOutput:")
+#     result2 = solve_part1(input2)
+#     print("\n✓ Test case 2 passed")
+#
+#     print("\n" + "=" * 60)
+#     print("PART 2: Contract Updates")
+#     print("=" * 60)
+#
+#     # Test case 1
+#     transactions_csv = """customer_id,merchant_id,payout_date,card_type,amount
+# cust1,merchantA,2022-01-05,Visa,300
+# cust2,merchantA,2022-01-05,Visa,200
+# cust3,merchantB,2022-01-06,MasterCard,1000"""
+#
+#     contracts_csv = """contract_id,merchant_id,payout_date,card_type,amount
+# contract1,merchantA,2022-01-05,Visa,500"""
+#
+#     print("Transactions:")
+#     print(transactions_csv)
+#     print("\nContracts:")
+#     print(contracts_csv)
+#     print("\nOutput:")
+#     result3 = solve_part2(transactions_csv, contracts_csv)
+#
+#     assert "contract1,Visa,2022-01-05,500" in result3
+#     assert "merchantB,MasterCard,2022-01-06,1000" in result3
+#     assert "merchantA" not in result3.split("\n")[1:]  # merchantA should be replaced
+#     print("\n✓ Test case 1 passed")
+#
+#     # Test case 2: Multiple contracts
+#     transactions_csv2 = """customer_id,merchant_id,payout_date,card_type,amount
+# cust1,merchantA,2022-01-07,Visa,500
+# cust2,merchantA,2022-01-07,Visa,250
+# cust3,merchantB,2022-01-08,MasterCard,1250
+# cust4,merchantC,2022-01-09,Visa,1500"""
+#
+#     contracts_csv2 = """contract_id,merchant_id,payout_date,card_type,amount
+# contract1,merchantA,2022-01-07,Visa,750
+# contract2,merchantC,2022-01-09,Visa,1500"""
+#
+#     print("\n" + "-" * 40)
+#     print("Test case 2:")
+#     print("Transactions:")
+#     print(transactions_csv2)
+#     print("\nContracts:")
+#     print(contracts_csv2)
+#     print("\nOutput:")
+#     result4 = solve_part2(transactions_csv2, contracts_csv2)
+#
+#     assert "contract1,Visa,2022-01-07,750" in result4
+#     assert "contract2,Visa,2022-01-09,1500" in result4
+#     assert "merchantB,MasterCard,2022-01-08,1250" in result4
+#     print("\n✓ Test case 2 passed")
+#
+#     print("\n" + "=" * 60)
+#     print("PRODUCTION SERVICE DEMO")
+#     print("=" * 60)
+#
+#     service = ReceivableService()
+#
+#     # Process transactions
+#     txn_summary = service.process_transactions(transactions_csv2)
+#     print(f"Transaction processing: {txn_summary}")
+#
+#     # Apply contracts
+#     contract_summary = service.apply_contracts(contracts_csv2)
+#     print(f"Contract processing: {contract_summary}")
+#
+#     # Get final state
+#     print(f"Final summary: {service.get_summary()}")
+#     print(f"\nFinal CSV:\n{service.get_receivables_csv()}")
+#
+#     print("\n" + "=" * 60)
+#     print("All tests passed! ✓")
+#     print("=" * 60)
 
-if __name__ == "__main__":
-    print("=" * 60)
-    print("PART 1: Transaction Aggregation")
-    print("=" * 60)
-    
-    # Test case 1
-    input1 = """customer_id,merchant_id,payout_date,card_type,amount
-cust1,merchantA,2021-12-30,Visa,150
-cust2,merchantA,2021-12-30,Visa,200
-cust3,merchantB,2021-12-31,MasterCard,300
-cust4,merchantA,2021-12-30,Visa,50"""
-    
-    print("Input:")
-    print(input1)
-    print("\nOutput:")
-    result1 = solve_part1(input1)
-    
-    # Verify aggregation
-    assert "merchantA,Visa,2021-12-30,400" in result1
-    assert "merchantB,MasterCard,2021-12-31,300" in result1
-    print("\n✓ Test case 1 passed")
-    
-    # Test case 2: Multiple card types for same merchant
-    input2 = """customer_id,merchant_id,payout_date,card_type,amount
-cust1,merchantA,2021-12-29,MasterCard,50
-cust2,merchantA,2021-12-29,Visa,150
-cust3,merchantB,2021-12-31,Visa,300
-cust4,merchantB,2021-12-29,MasterCard,200"""
-    
-    print("\n" + "-" * 40)
-    print("Test case 2:")
-    print("Input:")
-    print(input2)
-    print("\nOutput:")
-    result2 = solve_part1(input2)
-    print("\n✓ Test case 2 passed")
-    
-    print("\n" + "=" * 60)
-    print("PART 2: Contract Updates")
-    print("=" * 60)
-    
-    # Test case 1
-    transactions_csv = """customer_id,merchant_id,payout_date,card_type,amount
-cust1,merchantA,2022-01-05,Visa,300
-cust2,merchantA,2022-01-05,Visa,200
-cust3,merchantB,2022-01-06,MasterCard,1000"""
-    
-    contracts_csv = """contract_id,merchant_id,payout_date,card_type,amount
-contract1,merchantA,2022-01-05,Visa,500"""
-    
-    print("Transactions:")
-    print(transactions_csv)
-    print("\nContracts:")
-    print(contracts_csv)
-    print("\nOutput:")
-    result3 = solve_part2(transactions_csv, contracts_csv)
-    
-    assert "contract1,Visa,2022-01-05,500" in result3
-    assert "merchantB,MasterCard,2022-01-06,1000" in result3
-    assert "merchantA" not in result3.split("\n")[1:]  # merchantA should be replaced
-    print("\n✓ Test case 1 passed")
-    
-    # Test case 2: Multiple contracts
-    transactions_csv2 = """customer_id,merchant_id,payout_date,card_type,amount
-cust1,merchantA,2022-01-07,Visa,500
-cust2,merchantA,2022-01-07,Visa,250
-cust3,merchantB,2022-01-08,MasterCard,1250
-cust4,merchantC,2022-01-09,Visa,1500"""
-    
-    contracts_csv2 = """contract_id,merchant_id,payout_date,card_type,amount
-contract1,merchantA,2022-01-07,Visa,750
-contract2,merchantC,2022-01-09,Visa,1500"""
-    
-    print("\n" + "-" * 40)
-    print("Test case 2:")
-    print("Transactions:")
-    print(transactions_csv2)
-    print("\nContracts:")
-    print(contracts_csv2)
-    print("\nOutput:")
-    result4 = solve_part2(transactions_csv2, contracts_csv2)
-    
-    assert "contract1,Visa,2022-01-07,750" in result4
-    assert "contract2,Visa,2022-01-09,1500" in result4
-    assert "merchantB,MasterCard,2022-01-08,1250" in result4
-    print("\n✓ Test case 2 passed")
-    
-    print("\n" + "=" * 60)
-    print("PRODUCTION SERVICE DEMO")
-    print("=" * 60)
-    
-    service = ReceivableService()
-    
-    # Process transactions
-    txn_summary = service.process_transactions(transactions_csv2)
-    print(f"Transaction processing: {txn_summary}")
-    
-    # Apply contracts
-    contract_summary = service.apply_contracts(contracts_csv2)
-    print(f"Contract processing: {contract_summary}")
-    
-    # Get final state
-    print(f"Final summary: {service.get_summary()}")
-    print(f"\nFinal CSV:\n{service.get_receivables_csv()}")
-    
-    print("\n" + "=" * 60)
-    print("All tests passed! ✓")
-    print("=" * 60)
+from pydantic import BaseModel
 
+class ReceivableKey(BaseModel):
+    merchant_id: str
+    card_type: str
+    payout_date: str
+
+    def __hash__(self):
+        return hash((self.merchant_id, self.card_type, self.payout_date))
+
+# create key
+k1 = ReceivableKey(
+    merchant_id="m1",
+    card_type="VISA",
+    payout_date="2026-01-01",
+)
+
+# use as dict key
+d = {k1: "hello"}
+
+# lookup using the SAME instance
+print(d[k1])  # ✅ hello
+
+# lookup using an EQUIVALENT instance
+k2 = ReceivableKey(
+    merchant_id="m1",
+    card_type="VISA",
+    payout_date="2026-01-01",
+)
+
+print(d[k2])  # ✅ hello

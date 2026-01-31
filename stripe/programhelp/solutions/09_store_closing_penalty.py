@@ -1,11 +1,13 @@
 """
 Stripe Interview: Store Closing Time Penalty
 
+Source: https://programhelp.net/en/oa/stripe-oa-interview-questions-experience/
+
 Problem:
 Given a customer visit log for a store, find the optimal closing time to minimize penalty.
 
 Part 1: Compute Penalty
-    - Input: log string like "Y Y N Y" (Y=customer came, N=no customer)
+    - Input: log string like "N Y Y N Y" (Y=customer came, N=no customer)
     - Input: closing_time (hour index when store closes)
     - Penalty rules:
         * If N (no customer) when store is OPEN → +1 (wasted operating cost)

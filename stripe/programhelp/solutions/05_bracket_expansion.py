@@ -1,6 +1,10 @@
 """
 Stripe Interview: Bracket Expansion
 
+Source: LeetCode 1087 - Brace Expansion (commonly asked in tech interviews)
+        ⚠️ NOT from programhelp.net - This is a general string parsing problem
+        often associated with shell/bash glob patterns
+
 Problem:
 Expand brace expressions like shell glob patterns.
 
@@ -526,7 +530,36 @@ class StackBasedExpander:
             options.append(''.join(current))
         
         return options
+# =============================================================================
+# Nikhil Solution
+# =============================================================================
 
+
+def multiply_list(existing_list, chunks):
+    new_list = []
+    for item in existing_list:
+        for chunk in chunks:
+            new_list.append(item+chunk)
+    return new_list
+
+def parse_brackets():
+    input1 = "/2022/{jan,feb,march}/report"
+    final_list = ['']
+
+    index = 0
+    while index < len(input1):
+        if input1[index] not in ['{','}']:
+            # append in all indexes
+            for item in final_list:
+                item += input1[index]
+
+        elif input1[index] == '{':
+            final_list.append('{')
+        else:
+            chunks = final_list.pop()[1:].split(",")
+            final_list = multiply_list(final_list, chunks)
+        index+=1
+    return final_list
 
 # =============================================================================
 # Test Cases

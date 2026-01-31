@@ -1,6 +1,10 @@
 """
 Stripe Interview: Email Normalization & Verification
 
+Source: LeetCode 929 - Unique Email Addresses (Google interview classic)
+        ⚠️ NOT from programhelp.net - This is a common string manipulation problem
+        often associated with Google interviews, included here for completeness
+
 Problem:
 Check if two email addresses are equivalent under Stripe's normalization rules:
 1. Ignore '.' in the local name (before @)

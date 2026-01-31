@@ -1,85 +1,88 @@
 """
-Stripe Interview: HTTP Header Parser
+Stripe Interview: Accept-Language Header Parser
 
-Problem A: General HTTP Header Parser
-Given a raw HTTP Request string, parse out the headers and handle:
-- Duplicate keys
-- Case sensitivity
-- Malformed inputs
-- Blank lines
-
-Problem B: Accept-Language Header Parser (specific case)
-Parse "Accept-Language: en-US,en;q=0.8,fr;q=0.9,de;q=0.7"
-Return languages ordered by quality value (q). Default q=1.0 if missing.
-Break ties by order of appearance.
-
-Time: 30-40 minutes
-Focus: String parsing, edge cases, robustness, testability
+Source: https://programhelp.net/en/oa/stripe-oa-interview-questions-experience/
+        https://programhelp.net/en/vo/stripe-interview-process-explained-2025-edition/
 
 =============================================================================
-TEST CASES - Problem A (HTTP Header Parser)
+PROBLEM (from OA - stripe-oa-interview-questions-experience)
 =============================================================================
 
-Test 1: Standard HTTP request
-    Input:  "GET /path HTTP/1.1\\r\\n"
-            "Host: example.com\\r\\n"
-            "Content-Type: application/json\\r\\n"
-            "\\r\\n"
-    Output: {"Host": "example.com", "Content-Type": "application/json"}
+You are given an HTTP header string in the format:
+    Accept-Language: en-US,en;q=0.8,fr;q=0.9,de;q=0.7
 
-Test 2: Duplicate headers (should combine or last-wins)
-    Input:  "Cookie: session=abc\\r\\n"
-            "Cookie: user=123\\r\\n"
-    Output: {"Cookie": ["session=abc", "user=123"]} OR last-wins
+Parse the string and return the list of languages ordered by their quality 
+value (q). If q is missing, it defaults to 1.0. Ties should be broken by 
+the order of appearance.
 
-Test 3: Case insensitive header names
-    Input:  "content-type: text/html\\r\\n"
-            "CONTENT-TYPE: application/json\\r\\n"
-    Output: Headers should be treated as same key
-
-Test 4: Header with colon in value
-    Input:  "Date: Mon, 01 Jan 2024 12:00:00 GMT\\r\\n"
-    Output: {"Date": "Mon, 01 Jan 2024 12:00:00 GMT"}
-
-Test 5: Malformed header (no colon)
-    Input:  "InvalidHeader\\r\\n"
-    Output: Skip or error handling
+Output for the above example should be:
+    ["en-US", "fr", "en", "de"]
 
 =============================================================================
-TEST CASES - Problem B (Accept-Language Parser)
+PROBLEM (from VO - stripe-interview-process-explained-2025-edition)  
 =============================================================================
 
-Test 1: Standard with quality values
-    Input:  "Accept-Language: en-US,en;q=0.8,fr;q=0.9,de;q=0.7"
-    Output: ["en-US", "fr", "en", "de"]  # sorted by q desc, default q=1.0
+In an HTTP request, the Accept-Language header describes the list of languages 
+that the requester would like content returned in. This header takes the form 
+of a comma-separated list of language tags.
 
-Test 2: No quality values (all default to 1.0)
-    Input:  "Accept-Language: en,fr,de"
-    Output: ["en", "fr", "de"]  # preserve order
+For example: Accept-Language: en-US, fr-CA, fr-FR
 
-Test 3: All same quality (preserve order)
-    Input:  "Accept-Language: en;q=0.5,fr;q=0.5,de;q=0.5"
-    Output: ["en", "fr", "de"]  # first-come order
+This means the reader would accept:
+- American English (most preferred)
+- French as spoken in Canada
+- French as spoken in France
 
-Test 4: Mixed with and without quality
-    Input:  "Accept-Language: de;q=0.8,en-US,fr;q=0.9"
-    Output: ["en-US", "fr", "de"]  # en-US has q=1.0
+We are writing a server that needs to return content in an acceptable language.
+Our server does not support all possible languages, but there is a set of 
+languages that we DO support.
+
+Write a function that takes two arguments:
+1. A string representing the value of the Accept-Language header
+2. A set of supported languages
+
+Returns a list of language tags that are suitable for the request, in 
+descending order of preference (same order as they appear in header).
+
+Examples:
+    parse_accept_language("en-US, fr-CA, fr-FR", ["fr-FR", "en-US"])
+    # Returns: ["en-US", "fr-FR"]
+    
+    parse_accept_language("fr-CA, fr-FR", ["en-US", "fr-FR"])
+    # Returns: ["fr-FR"]
+    
+    parse_accept_language("en-US", ["en-US", "fr-CA"])
+    # Returns: ["en-US"]
+
+=============================================================================
+TEST CASES
+=============================================================================
+
+Part 1 (OA - Basic parsing with quality):
+    Test 1: "en-US,en;q=0.8,fr;q=0.9,de;q=0.7" -> ["en-US", "fr", "en", "de"]
+    Test 2: "en,fr,de" -> ["en", "fr", "de"]  (all q=1.0, preserve order)
+    Test 3: "en;q=0.5,fr;q=0.5" -> ["en", "fr"]  (same q, preserve order)
+    Test 4: "" -> []
+
+Part 2 (VO - With supported languages filter):
+    Test 1: ("en-US, fr-CA, fr-FR", ["fr-FR", "en-US"]) -> ["en-US", "fr-FR"]
+    Test 2: ("fr-CA, fr-FR", ["en-US", "fr-FR"]) -> ["fr-FR"]
+    Test 3: ("en-US", ["en-US", "fr-CA"]) -> ["en-US"]
+    Test 4: ("de-DE", ["en-US", "fr-FR"]) -> []  (no match)
 
 EDGE CASES:
-- Empty header value → return []
-- Whitespace around language tags → trim
-- Invalid q value (not a number) → handle gracefully
-- q value out of range (q>1 or q<0) → clamp or reject
-- Single language in list
-- Language tag with region code (en-US vs en)
-- Very long Accept-Language header (100+ languages)
-- Extra semicolons or commas
+- Empty header -> []
+- Whitespace around language tags -> trim
+- Invalid q value -> use default 1.0
+- q out of range (>1 or <0) -> clamp to [0, 1]
+- No supported languages match -> []
+
+Time: 30-40 minutes
+Focus: String parsing, sorting, filtering
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
-from collections import OrderedDict
-import re
 
 
 # =============================================================================
@@ -87,191 +90,21 @@ import re
 # =============================================================================
 
 @dataclass
-class Header:
-    """Represents a single HTTP header"""
-    name: str
-    value: str
-    original_name: str  # Preserve original casing
-    
-    def __str__(self) -> str:
-        return f"{self.original_name}: {self.value}"
-
-
-@dataclass
-class ParsedRequest:
-    """Represents a parsed HTTP request"""
-    method: str
-    path: str
-    http_version: str
-    headers: dict[str, list[str]]  # name (lowercase) -> list of values
-    body: str
-    
-    def get_header(self, name: str) -> Optional[str]:
-        """Get first value of a header (case-insensitive)"""
-        values = self.headers.get(name.lower())
-        return values[0] if values else None
-    
-    def get_all_headers(self, name: str) -> list[str]:
-        """Get all values of a header (for duplicates)"""
-        return self.headers.get(name.lower(), [])
-
-
-@dataclass
-class Language:
-    """Represents a language preference from Accept-Language"""
+class LanguagePreference:
+    """Represents a single language preference with quality value"""
     code: str
     quality: float
-    order: int  # Original order for tie-breaking
+    order: int  # Original position for tie-breaking
     
-    def __lt__(self, other: 'Language') -> bool:
-        # Higher quality first, then earlier order
+    def __lt__(self, other: 'LanguagePreference') -> bool:
+        """Sort by quality descending, then by order ascending"""
         if self.quality != other.quality:
-            return self.quality > other.quality
-        return self.order < other.order
+            return self.quality > other.quality  # Higher quality first
+        return self.order < other.order  # Earlier appearance wins ties
 
 
 # =============================================================================
-# Part A: General HTTP Header Parser
-# =============================================================================
-
-class HTTPHeaderParser:
-    """
-    Parses HTTP request headers.
-    
-    Features:
-    - Case-insensitive header names (per RFC 2616)
-    - Support for duplicate headers (stored as list)
-    - Handles malformed input gracefully
-    - Preserves header value whitespace
-    
-    Design:
-    - Stateless parser (functional style)
-    - Returns structured result object
-    - Easy to extend for specific header parsing
-    """
-    
-    # HTTP/1.1 line ending
-    CRLF = "\r\n"
-    LF = "\n"
-    
-    def parse(self, raw_request: str) -> ParsedRequest:
-        """
-        Parse raw HTTP request string.
-        
-        Args:
-            raw_request: Full HTTP request as string
-            
-        Returns:
-            ParsedRequest with method, path, headers, body
-        """
-        # Normalize line endings
-        normalized = raw_request.replace(self.CRLF, self.LF)
-        
-        # Split into lines
-        lines = normalized.split(self.LF)
-        
-        if not lines:
-            return ParsedRequest("", "", "", {}, "")
-        
-        # Parse request line
-        method, path, version = self._parse_request_line(lines[0])
-        
-        # Parse headers (until blank line)
-        headers = OrderedDict()
-        body_start = 1
-        
-        for i, line in enumerate(lines[1:], start=1):
-            if not line.strip():
-                # Blank line - end of headers
-                body_start = i + 1
-                break
-            
-            header = self._parse_header_line(line)
-            if header:
-                name_lower = header.name.lower()
-                if name_lower not in headers:
-                    headers[name_lower] = []
-                headers[name_lower].append(header.value)
-        
-        # Everything after blank line is body
-        body = self.LF.join(lines[body_start:]) if body_start < len(lines) else ""
-        
-        return ParsedRequest(
-            method=method,
-            path=path,
-            http_version=version,
-            headers=dict(headers),
-            body=body.strip()
-        )
-    
-    def _parse_request_line(self, line: str) -> tuple[str, str, str]:
-        """Parse the first line: GET /path HTTP/1.1"""
-        parts = line.strip().split(' ')
-        
-        if len(parts) >= 3:
-            return parts[0], parts[1], ' '.join(parts[2:])
-        elif len(parts) == 2:
-            return parts[0], parts[1], ""
-        elif len(parts) == 1:
-            return parts[0], "", ""
-        else:
-            return "", "", ""
-    
-    def _parse_header_line(self, line: str) -> Optional[Header]:
-        """
-        Parse a single header line.
-        
-        Format: Header-Name: Header Value
-        
-        Handles:
-        - Missing colon (returns None)
-        - Empty value
-        - Leading/trailing whitespace in value
-        """
-        colon_idx = line.find(':')
-        
-        if colon_idx == -1:
-            # No colon - malformed header, skip
-            return None
-        
-        name = line[:colon_idx].strip()
-        value = line[colon_idx + 1:].strip()
-        
-        if not name:
-            # Empty header name - malformed
-            return None
-        
-        return Header(
-            name=name.lower(),
-            value=value,
-            original_name=name
-        )
-    
-    def parse_headers_only(self, header_string: str) -> dict[str, list[str]]:
-        """
-        Parse just headers (no request line).
-        
-        Useful for parsing header blocks from other contexts.
-        """
-        lines = header_string.replace(self.CRLF, self.LF).split(self.LF)
-        headers = OrderedDict()
-        
-        for line in lines:
-            if not line.strip():
-                continue
-            
-            header = self._parse_header_line(line)
-            if header:
-                name_lower = header.name.lower()
-                if name_lower not in headers:
-                    headers[name_lower] = []
-                headers[name_lower].append(header.value)
-        
-        return dict(headers)
-
-
-# =============================================================================
-# Part B: Accept-Language Parser
+# Part 1: Basic Accept-Language Parser (OA Version)
 # =============================================================================
 
 class AcceptLanguageParser:
@@ -284,172 +117,217 @@ class AcceptLanguageParser:
     - If q is missing, defaults to 1.0
     - Higher q = higher priority
     - Ties broken by order of appearance
-    
-    Returns languages sorted by priority.
     """
     
     DEFAULT_QUALITY = 1.0
     
     def parse(self, header_value: str) -> list[str]:
         """
-        Parse Accept-Language header value.
+        Parse Accept-Language header and return languages sorted by quality.
         
         Args:
             header_value: e.g., "en-US,en;q=0.8,fr;q=0.9"
             
         Returns:
             List of language codes sorted by quality (descending)
+            
+        Example:
+            >>> parser.parse("en-US,en;q=0.8,fr;q=0.9,de;q=0.7")
+            ["en-US", "fr", "en", "de"]
         """
         if not header_value or not header_value.strip():
             return []
         
-        languages = []
+        preferences = []
         parts = header_value.split(',')
         
         for order, part in enumerate(parts):
-            lang = self._parse_language_part(part.strip(), order)
-            if lang:
-                languages.append(lang)
+            pref = self._parse_single_language(part.strip(), order)
+            if pref:
+                preferences.append(pref)
         
-        # Sort by quality (desc), then by order (asc)
-        languages.sort()
+        # Sort by quality (desc), then by original order (asc)
+        preferences.sort()
         
-        return [lang.code for lang in languages]
+        return [pref.code for pref in preferences]
     
-    def _parse_language_part(self, part: str, order: int) -> Optional[Language]:
+    def _parse_single_language(self, part: str, order: int) -> Optional[LanguagePreference]:
         """
-        Parse a single language entry.
-        
-        Format: "en-US" or "en;q=0.8"
+        Parse a single language entry like "en-US" or "en;q=0.8"
         """
         if not part:
             return None
         
-        # Split by semicolon
+        # Split by semicolon to separate language from quality
         segments = part.split(';')
         code = segments[0].strip()
         
         if not code:
             return None
         
-        # Parse quality factor
+        # Extract quality value
         quality = self.DEFAULT_QUALITY
         
         for segment in segments[1:]:
             segment = segment.strip()
-            if segment.startswith('q='):
+            if segment.lower().startswith('q='):
                 try:
-                    quality = float(segment[2:])
-                    # Clamp to valid range
-                    quality = max(0.0, min(1.0, quality))
+                    q_value = float(segment[2:])
+                    # Clamp to valid range [0, 1]
+                    quality = max(0.0, min(1.0, q_value))
                 except ValueError:
-                    pass  # Keep default quality
+                    # Invalid q value, keep default
+                    pass
         
-        return Language(code=code, quality=quality, order=order)
-    
-    def parse_with_details(self, header_value: str) -> list[Language]:
-        """Parse and return full Language objects with quality info"""
-        if not header_value:
-            return []
-        
-        languages = []
-        parts = header_value.split(',')
-        
-        for order, part in enumerate(parts):
-            lang = self._parse_language_part(part.strip(), order)
-            if lang:
-                languages.append(lang)
-        
-        languages.sort()
-        return languages
+        return LanguagePreference(code=code, quality=quality, order=order)
 
 
 # =============================================================================
-# Combined: Full HTTP Parser with Accept-Language Support
+# Part 2: Accept-Language with Supported Languages Filter (VO Version)
 # =============================================================================
 
-class FullHTTPParser:
+class AcceptLanguageWithFilter:
     """
-    Complete HTTP parser with specialized header parsing.
+    Extended parser that filters by supported languages.
     
-    Combines general header parsing with specific parsers
-    for complex headers like Accept-Language, Cookie, etc.
+    Takes the Accept-Language header AND a set of supported languages,
+    returns only the intersection in preference order.
     """
     
     def __init__(self):
-        self.header_parser = HTTPHeaderParser()
-        self.accept_lang_parser = AcceptLanguageParser()
+        self.parser = AcceptLanguageParser()
     
-    def parse(self, raw_request: str) -> ParsedRequest:
-        """Parse full HTTP request"""
-        return self.header_parser.parse(raw_request)
-    
-    def get_preferred_languages(self, request: ParsedRequest) -> list[str]:
-        """Extract and sort languages from Accept-Language header"""
-        accept_lang = request.get_header("Accept-Language")
-        if not accept_lang:
+    def parse(
+        self, 
+        header_value: str, 
+        supported_languages: list[str]
+    ) -> list[str]:
+        """
+        Parse Accept-Language and filter by supported languages.
+        
+        Args:
+            header_value: Accept-Language header value
+            supported_languages: List of languages our server supports
+            
+        Returns:
+            Languages that are both requested AND supported, in preference order
+            
+        Example:
+            >>> parser.parse("en-US, fr-CA, fr-FR", ["fr-FR", "en-US"])
+            ["en-US", "fr-FR"]
+        """
+        if not header_value or not header_value.strip():
             return []
-        return self.accept_lang_parser.parse(accept_lang)
-    
-    def get_content_type(self, request: ParsedRequest) -> Optional[str]:
-        """Extract Content-Type (common need)"""
-        return request.get_header("Content-Type")
+        
+        if not supported_languages:
+            return []
+        
+        # Convert supported to set for O(1) lookup
+        supported_set = set(supported_languages)
+        
+        # Parse header (this preserves order from header)
+        preferences = []
+        parts = header_value.split(',')
+        
+        for order, part in enumerate(parts):
+            code = part.strip()
+            # Handle quality notation (strip it for matching)
+            if ';' in code:
+                code = code.split(';')[0].strip()
+            
+            if code and code in supported_set:
+                preferences.append((order, code))
+        
+        # Sort by original order (preference order from header)
+        preferences.sort(key=lambda x: x[0])
+        
+        return [code for _, code in preferences]
 
 
 # =============================================================================
 # Convenience Functions
 # =============================================================================
 
-def parse_http_headers(raw_request: str) -> dict[str, list[str]]:
-    """
-    Simple function to parse HTTP headers.
-    
-    Returns:
-        Dict mapping header names (lowercase) to list of values
-    """
-    parser = HTTPHeaderParser()
-    result = parser.parse(raw_request)
-    return result.headers
-
-
 def parse_accept_language(header_value: str) -> list[str]:
     """
-    Parse Accept-Language header and return sorted languages.
+    Part 1: Parse Accept-Language header and return sorted languages.
     
     Example:
-        Input: "en-US,en;q=0.8,fr;q=0.9,de;q=0.7"
-        Output: ["en-US", "fr", "en", "de"]
+        >>> parse_accept_language("en-US,en;q=0.8,fr;q=0.9,de;q=0.7")
+        ["en-US", "fr", "en", "de"]
     """
     parser = AcceptLanguageParser()
     return parser.parse(header_value)
 
 
+def parse_accept_language_with_supported(
+    header_value: str, 
+    supported_languages: list[str]
+) -> list[str]:
+    """
+    Part 2: Parse Accept-Language and filter by supported languages.
+    
+    Example:
+        >>> parse_accept_language_with_supported(
+        ...     "en-US, fr-CA, fr-FR", 
+        ...     ["fr-FR", "en-US"]
+        ... )
+        ["en-US", "fr-FR"]
+    """
+    parser = AcceptLanguageWithFilter()
+    return parser.parse(header_value, supported_languages)
+
+
 # =============================================================================
-# Follow-up: Cookie Parser
+# Follow-up: Language Matching with Wildcards
 # =============================================================================
 
-class CookieParser:
+class AcceptLanguageWithWildcard:
     """
-    Parses Cookie header values.
+    Extended parser that handles wildcard language matching.
     
-    Format: "name1=value1; name2=value2"
+    For example:
+    - "en" matches "en-US", "en-GB", etc.
+    - "fr" matches "fr-FR", "fr-CA", etc.
     """
     
-    def parse(self, cookie_string: str) -> dict[str, str]:
-        """Parse cookie string into dict"""
-        cookies = {}
+    def parse(
+        self, 
+        header_value: str, 
+        supported_languages: list[str]
+    ) -> list[str]:
+        """
+        Parse with partial/wildcard matching.
         
-        if not cookie_string:
-            return cookies
+        If user requests "en", match "en-US" from supported.
+        """
+        if not header_value or not supported_languages:
+            return []
         
-        pairs = cookie_string.split(';')
-        for pair in pairs:
-            pair = pair.strip()
-            if '=' in pair:
-                key, value = pair.split('=', 1)
-                cookies[key.strip()] = value.strip()
+        result = []
+        parts = header_value.split(',')
         
-        return cookies
+        for part in parts:
+            requested = part.strip()
+            if ';' in requested:
+                requested = requested.split(';')[0].strip()
+            
+            if not requested:
+                continue
+            
+            # Check exact match first
+            if requested in supported_languages:
+                if requested not in result:
+                    result.append(requested)
+                continue
+            
+            # Check partial match (e.g., "en" matches "en-US")
+            for supported in supported_languages:
+                if supported.startswith(requested + '-') or requested.startswith(supported + '-'):
+                    if supported not in result:
+                        result.append(supported)
+        
+        return result
 
 
 # =============================================================================
@@ -458,151 +336,135 @@ class CookieParser:
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("HTTP HEADER PARSER TESTS")
+    print("PART 1: Basic Accept-Language Parser (OA)")
     print("=" * 60)
     
-    # Test 1: Basic HTTP request parsing
-    print("\n--- Test 1: Basic Request Parsing ---")
+    # Test 1: Standard with quality values
+    result1 = parse_accept_language("en-US,en;q=0.8,fr;q=0.9,de;q=0.7")
+    print(f"\nTest 1: 'en-US,en;q=0.8,fr;q=0.9,de;q=0.7'")
+    print(f"  Expected: ['en-US', 'fr', 'en', 'de']")
+    print(f"  Got:      {result1}")
+    assert result1 == ["en-US", "fr", "en", "de"], f"Failed: {result1}"
+    print("  ✓ Passed")
     
-    raw_request = """GET /api/users HTTP/1.1
-Host: api.stripe.com
-Accept: application/json
-Content-Type: application/json
-Authorization: Bearer token123
-
-{"name": "test"}"""
+    # Test 2: No quality values (all default to 1.0, preserve order)
+    result2 = parse_accept_language("en,fr,de")
+    print(f"\nTest 2: 'en,fr,de' (no q values)")
+    print(f"  Expected: ['en', 'fr', 'de']")
+    print(f"  Got:      {result2}")
+    assert result2 == ["en", "fr", "de"], f"Failed: {result2}"
+    print("  ✓ Passed")
     
-    parser = HTTPHeaderParser()
-    result = parser.parse(raw_request)
+    # Test 3: Equal quality (preserve order)
+    result3 = parse_accept_language("en;q=0.5,fr;q=0.5,de;q=0.5")
+    print(f"\nTest 3: 'en;q=0.5,fr;q=0.5,de;q=0.5' (equal q)")
+    print(f"  Expected: ['en', 'fr', 'de']")
+    print(f"  Got:      {result3}")
+    assert result3 == ["en", "fr", "de"], f"Failed: {result3}"
+    print("  ✓ Passed")
     
-    print(f"Method: {result.method}")
-    print(f"Path: {result.path}")
-    print(f"Version: {result.http_version}")
-    print(f"Headers: {result.headers}")
-    print(f"Body: {result.body}")
+    # Test 4: Empty input
+    result4 = parse_accept_language("")
+    print(f"\nTest 4: '' (empty)")
+    print(f"  Expected: []")
+    print(f"  Got:      {result4}")
+    assert result4 == [], f"Failed: {result4}"
+    print("  ✓ Passed")
     
-    assert result.method == "GET"
-    assert result.path == "/api/users"
-    assert result.get_header("host") == "api.stripe.com"
-    assert result.get_header("HOST") == "api.stripe.com"  # Case insensitive
-    print("✓ Basic parsing passed")
+    # Test 5: Mixed with and without quality
+    result5 = parse_accept_language("de;q=0.8,en-US,fr;q=0.9")
+    print(f"\nTest 5: 'de;q=0.8,en-US,fr;q=0.9' (mixed)")
+    print(f"  Expected: ['en-US', 'fr', 'de'] (en-US has q=1.0)")
+    print(f"  Got:      {result5}")
+    assert result5 == ["en-US", "fr", "de"], f"Failed: {result5}"
+    print("  ✓ Passed")
     
-    # Test 2: Duplicate headers
-    print("\n--- Test 2: Duplicate Headers ---")
-    
-    raw_with_dupes = """GET / HTTP/1.1
-Set-Cookie: session=abc123
-Set-Cookie: user=john
-Accept: text/html"""
-    
-    result2 = parser.parse(raw_with_dupes)
-    cookies = result2.get_all_headers("Set-Cookie")
-    print(f"All Set-Cookie values: {cookies}")
-    
-    assert len(cookies) == 2
-    assert "session=abc123" in cookies
-    assert "user=john" in cookies
-    print("✓ Duplicate headers handled")
-    
-    # Test 3: Malformed input
-    print("\n--- Test 3: Malformed Input ---")
-    
-    malformed = """GET /path HTTP/1.1
-Good-Header: value
-BadHeaderNoColon
-Another: valid
-: EmptyName
-"""
-    
-    result3 = parser.parse(malformed)
-    print(f"Parsed headers: {result3.headers}")
-    
-    assert "good-header" in result3.headers
-    assert "another" in result3.headers
-    # BadHeaderNoColon and :EmptyName should be skipped
-    print("✓ Malformed headers handled gracefully")
-    
-    # Test 4: Accept-Language parsing
-    print("\n--- Test 4: Accept-Language Parsing ---")
-    
-    accept_lang = "en-US,en;q=0.8,fr;q=0.9,de;q=0.7"
-    languages = parse_accept_language(accept_lang)
-    
-    print(f"Input: {accept_lang}")
-    print(f"Sorted languages: {languages}")
-    
-    assert languages == ["en-US", "fr", "en", "de"], f"Got {languages}"
-    print("✓ Accept-Language parsing passed")
-    
-    # Test 5: Accept-Language edge cases
-    print("\n--- Test 5: Accept-Language Edge Cases ---")
-    
-    # Missing q defaults to 1.0
-    result_a = parse_accept_language("en,fr;q=0.9")
-    print(f"Missing q: {result_a}")
-    assert result_a[0] == "en"  # en has q=1.0
-    
-    # Equal quality - order matters
-    result_b = parse_accept_language("fr;q=0.8,de;q=0.8")
-    print(f"Equal quality: {result_b}")
-    assert result_b == ["fr", "de"]  # fr comes first
-    
-    # Empty/whitespace
-    result_c = parse_accept_language("")
-    print(f"Empty input: {result_c}")
-    assert result_c == []
-    
-    result_d = parse_accept_language("   ")
-    assert result_d == []
-    
-    print("✓ Edge cases handled")
-    
-    # Test 6: Accept-Language with details
-    print("\n--- Test 6: Accept-Language Details ---")
-    
-    al_parser = AcceptLanguageParser()
-    details = al_parser.parse_with_details("en-US,en;q=0.8,fr;q=0.9,*;q=0.1")
-    
-    for lang in details:
-        print(f"  {lang.code}: q={lang.quality}")
-    
-    # Test 7: Cookie parsing
-    print("\n--- Test 7: Cookie Parsing ---")
-    
-    cookie_parser = CookieParser()
-    cookies = cookie_parser.parse("session=abc123; user=john; theme=dark")
-    
-    print(f"Parsed cookies: {cookies}")
-    assert cookies["session"] == "abc123"
-    assert cookies["user"] == "john"
-    assert cookies["theme"] == "dark"
-    print("✓ Cookie parsing passed")
-    
-    # Test 8: Full integration
-    print("\n--- Test 8: Full Integration ---")
-    
-    full_request = """GET /page HTTP/1.1
-Host: example.com
-Accept-Language: es-ES,es;q=0.9,en;q=0.8
-Cookie: session=xyz; user=alice
-
-body content"""
-    
-    full_parser = FullHTTPParser()
-    parsed = full_parser.parse(full_request)
-    languages = full_parser.get_preferred_languages(parsed)
-    
-    print(f"Preferred languages: {languages}")
-    assert languages == ["es-ES", "es", "en"]
-    
-    cookie_header = parsed.get_header("Cookie")
-    if cookie_header:
-        cookies = CookieParser().parse(cookie_header)
-        print(f"Cookies: {cookies}")
-    
-    print("✓ Integration test passed")
+    # Test 6: Whitespace handling
+    result6 = parse_accept_language("  en-US , fr ; q=0.9 ")
+    print(f"\nTest 6: '  en-US , fr ; q=0.9 ' (whitespace)")
+    print(f"  Expected: ['en-US', 'fr']")
+    print(f"  Got:      {result6}")
+    assert result6 == ["en-US", "fr"], f"Failed: {result6}"
+    print("  ✓ Passed")
     
     print("\n" + "=" * 60)
-    print("All tests passed! ✓")
+    print("PART 2: Accept-Language with Supported Filter (VO)")
     print("=" * 60)
-
+    
+    # Test 7: Basic filter
+    result7 = parse_accept_language_with_supported(
+        "en-US, fr-CA, fr-FR", 
+        ["fr-FR", "en-US"]
+    )
+    print(f"\nTest 7: ('en-US, fr-CA, fr-FR', ['fr-FR', 'en-US'])")
+    print(f"  Expected: ['en-US', 'fr-FR']")
+    print(f"  Got:      {result7}")
+    assert result7 == ["en-US", "fr-FR"], f"Failed: {result7}"
+    print("  ✓ Passed")
+    
+    # Test 8: Only one match
+    result8 = parse_accept_language_with_supported(
+        "fr-CA, fr-FR", 
+        ["en-US", "fr-FR"]
+    )
+    print(f"\nTest 8: ('fr-CA, fr-FR', ['en-US', 'fr-FR'])")
+    print(f"  Expected: ['fr-FR']")
+    print(f"  Got:      {result8}")
+    assert result8 == ["fr-FR"], f"Failed: {result8}"
+    print("  ✓ Passed")
+    
+    # Test 9: Single language
+    result9 = parse_accept_language_with_supported(
+        "en-US", 
+        ["en-US", "fr-CA"]
+    )
+    print(f"\nTest 9: ('en-US', ['en-US', 'fr-CA'])")
+    print(f"  Expected: ['en-US']")
+    print(f"  Got:      {result9}")
+    assert result9 == ["en-US"], f"Failed: {result9}"
+    print("  ✓ Passed")
+    
+    # Test 10: No match
+    result10 = parse_accept_language_with_supported(
+        "de-DE", 
+        ["en-US", "fr-FR"]
+    )
+    print(f"\nTest 10: ('de-DE', ['en-US', 'fr-FR'])")
+    print(f"  Expected: []")
+    print(f"  Got:      {result10}")
+    assert result10 == [], f"Failed: {result10}"
+    print("  ✓ Passed")
+    
+    # Test 11: Empty header
+    result11 = parse_accept_language_with_supported("", ["en-US"])
+    print(f"\nTest 11: ('', ['en-US']) (empty header)")
+    print(f"  Expected: []")
+    print(f"  Got:      {result11}")
+    assert result11 == [], f"Failed: {result11}"
+    print("  ✓ Passed")
+    
+    # Test 12: Empty supported list
+    result12 = parse_accept_language_with_supported("en-US", [])
+    print(f"\nTest 12: ('en-US', []) (no supported)")
+    print(f"  Expected: []")
+    print(f"  Got:      {result12}")
+    assert result12 == [], f"Failed: {result12}"
+    print("  ✓ Passed")
+    
+    print("\n" + "=" * 60)
+    print("FOLLOW-UP: Wildcard Matching")
+    print("=" * 60)
+    
+    wildcard_parser = AcceptLanguageWithWildcard()
+    
+    # Test 13: Partial match
+    result13 = wildcard_parser.parse("en", ["en-US", "en-GB", "fr-FR"])
+    print(f"\nTest 13: 'en' matches ['en-US', 'en-GB', 'fr-FR']")
+    print(f"  Expected: ['en-US', 'en-GB']")
+    print(f"  Got:      {result13}")
+    assert "en-US" in result13 and "en-GB" in result13
+    print("  ✓ Passed")
+    
+    print("\n" + "=" * 60)
+    print("ALL TESTS PASSED! ✓")
+    print("=" * 60)

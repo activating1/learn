@@ -1,6 +1,8 @@
 """
 Stripe Interview: Number Pairs with One Digit Difference
 
+Source: https://programhelp.net/en/oa/stripe/stripe-oa-real-exam-questions-sharing/
+
 Problem:
 Given an array of numbers, find all pairs (i, j) where i < j such that:
 1. Both numbers have the same length (same number of digits)

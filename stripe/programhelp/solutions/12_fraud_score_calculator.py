@@ -1,7 +1,9 @@
 """
 Stripe Interview: Fraud Score Calculator
 
-Problem (from programhelp.net):
+Source: https://programhelp.net/en/oa/stripe-oa-questions-software-engineer/
+
+Problem:
 You are given:
 - transactions_list: list of transactions for a day
 - merchants_list: list of merchants with base_score
@@ -20,7 +22,6 @@ Key insight: Rules must be applied in SEPARATE PASSES (not combined in one loop)
 
 Time: 45-60 minutes
 Focus: State management, multi-pass processing, rule-based systems
-Sources: https://programhelp.net/oa/stripe-oa-questions-software-engineer/
 
 =============================================================================
 TEST CASES

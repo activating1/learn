@@ -1,6 +1,8 @@
 """
 Stripe Interview: Fraud Detection - "Catch Me If You Can"
 
+Source: https://programhelp.net/en/oa/stripe-oa-interview-questions-experience/
+
 Problem:
 You are given a list of transactions with fields:
 - user_id, timestamp, amount, ip_address
@@ -737,4 +739,155 @@ def run_comprehensive_tests():
 
 if __name__ == "__main__":
     run_comprehensive_tests()
+
+import datetime
+from abc import abstractmethod
+from collections import defaultdict, deque
+from datetime import time, timedelta
+from pydantic import BaseModel
+
+
+class Transaction(BaseModel):
+    txn_id: int
+    user_id: str
+    ts: time
+    amount: float
+    ip: str
+
+
+class FraudTransaction(BaseModel):
+    txn: Transaction
+    reason: str
+
+
+class FraudStrategy:
+    @abstractmethod
+    def validate_if_transaction_is_fraud(self, transactions: list[Transaction]):
+        pass
+
+
+class TenMinWindowFraudStrategy(FraudStrategy):
+
+    def _check_if_multiple_transactions_from_different_ip(self, window):
+        ip_to_trx = defaultdict(list)
+        for item in window:
+            ip_to_trx[item.ip].append(item)
+
+        return len(ip_to_trx.keys()) > 1
+
+    def validate_if_transaction_is_fraud(self, transactions: list[Transaction]) -> list[FraudTransaction]:
+        fraud_transactions = []
+        transactions_grouped_by_user = defaultdict(list)
+        for transaction in transactions:
+            transactions_grouped_by_user[transaction.user_id].append(transaction)
+
+        for user, user_transactions in transactions_grouped_by_user.items():
+            user_transactions.sort(key= lambda x: x.ts)
+
+            i = 0
+            ten_min_window = deque()
+
+            while i < len(user_transactions):
+                latest_transaction = user_transactions[i]
+                ten_min_window.append(latest_transaction)
+                latest_transaction_time = latest_transaction.ts
+                temporary_datetime_1 = datetime.datetime(
+                    day=1, year=1, month=1, second=latest_transaction_time.second,
+                    minute=latest_transaction_time.minute, hour=latest_transaction_time.hour, microsecond=latest_transaction_time.microsecond
+                )
+                temporary_datetime_2 = datetime.datetime(
+                    day=1, year=1, month=1, second=ten_min_window[0].ts.second,
+                    minute=ten_min_window[0].ts.minute, hour=ten_min_window[0].ts.hour, microsecond=ten_min_window[0].ts.microsecond
+                )
+                while ten_min_window and (temporary_datetime_1 - temporary_datetime_2) > timedelta(minutes=10):
+                    ten_min_window.popleft()
+
+                if self._check_if_multiple_transactions_from_different_ip(ten_min_window):
+                    fraud_transactions.append(FraudTransaction(txn=latest_transaction, reason="Multiple Transaction from different IP"))
+                i+=1
+        return fraud_transactions
+
+
+class OneHourWindowStrategy(FraudStrategy):
+    def _check_if_total_amount_greater_than_5000(self, window):
+        amount = sum([item.amount for item in window])
+        return amount > 5000
+
+    def validate_if_transaction_is_fraud(self, transactions: list[Transaction]) -> list[FraudTransaction]:
+        fraud_transactions = []
+        transactions_grouped_by_user = defaultdict(list)
+        for transaction in transactions:
+            transactions_grouped_by_user[transaction.user_id].append(transaction)
+
+        for user, user_transactions in transactions_grouped_by_user.items():
+            user_transactions.sort(key=lambda x: x.ts)
+
+            i = 0
+            one_hour_window = deque()
+
+            while i < len(user_transactions):
+                latest_transaction = user_transactions[i]
+                one_hour_window.append(latest_transaction)
+                latest_transaction_time : datetime.time = latest_transaction.ts
+                temporary_datetime_1 = datetime.datetime(
+                    day=1, year=1, month=1, second=latest_transaction_time.second,
+                    minute=latest_transaction_time.minute, hour=latest_transaction_time.hour, microsecond=latest_transaction_time.microsecond
+                )
+                temporary_datetime_2 = datetime.datetime(
+                    day=1, year=1, month=1, second=one_hour_window[0].ts.second,
+                    minute=one_hour_window[0].ts.minute, hour=one_hour_window[0].ts.hour, microsecond=one_hour_window[0].ts.microsecond
+                )
+                while one_hour_window and (temporary_datetime_1 - temporary_datetime_2) > timedelta(minutes=60):
+                    one_hour_window.popleft()
+
+                if self._check_if_total_amount_greater_than_5000(one_hour_window):
+                    fraud_transactions.append(
+                        FraudTransaction(txn=latest_transaction, reason="Total amount greater than 5000"))
+                i+=1
+        return fraud_transactions
+
+
+class FraudTransactionDetector:
+    def __init__(self):
+        self.fraud_strategy = []
+
+    def register_fraud_strategy(self, strategy: type(FraudStrategy)):
+        self.fraud_strategy.append(strategy)
+
+    def find_all_fraud_transactions(self, transactions) -> list[FraudTransaction]:
+        transactions = [Transaction(**transaction) for transaction in transactions]
+        fraud_transactions = []
+        for strategy in self.fraud_strategy:
+            fraud_transactions.extend(
+                strategy().validate_if_transaction_is_fraud(transactions=transactions)
+            )
+        return fraud_transactions
+
+
+detector = FraudTransactionDetector()
+detector.register_fraud_strategy(OneHourWindowStrategy)
+detector.register_fraud_strategy(TenMinWindowFraudStrategy)
+
+print(detector.find_all_fraud_transactions([
+        {"txn_id": 1, "user_id": "U1", "ts": "10:00:00", "amount": 100, "ip": "1.1.1.1"},
+        {"txn_id": 2, "user_id": "U1", "ts": "10:05:00", "amount": 200, "ip": "2.2.2.2"}
+    ]))
+print(detector.find_all_fraud_transactions([
+        {"txn_id": 1, "user_id": "U1", "ts": "10:00:00", "amount": 100, "ip": "1.1.1.1"},
+        {"txn_id": 2, "user_id": "U1", "ts": "10:15:00", "amount": 200, "ip": "2.2.2.2"}
+    ]))
+print(detector.find_all_fraud_transactions(
+[
+        {"txn_id": 1, "user_id": "U1", "ts": "10:00:00", "amount": 2000, "ip": "1.1.1.1"},
+        {"txn_id": 2, "user_id": "U1", "ts": "10:30:00", "amount": 2000, "ip": "1.1.1.1"},
+        {"txn_id": 3, "user_id": "U1", "ts": "10:45:00", "amount": 1500, "ip": "1.1.1.1"}
+    ]
+))
+print(detector.find_all_fraud_transactions(
+[
+        {"txn_id": 1, "user_id": "U1", "ts": "10:00:00", "amount": 3000, "ip": "1.1.1.1"},
+        {"txn_id": 2, "user_id": "U1", "ts": "10:05:00", "amount": 3000, "ip": "2.2.2.2"}
+    ]
+)
+)
 

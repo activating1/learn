@@ -1,7 +1,10 @@
 """
 Stripe Interview: Transaction Fee Calculator
 
-Problem (from programhelp.net VO):
+Source: https://programhelp.net/en/vo/stripe-2026-new-grad-vo-interview/
+        https://programhelp.net/en/vo/stripe-vo-real-coding-2/
+
+Problem:
 Parse CSV transactions and calculate fees based on transaction status.
 
 Part 1: Basic fee calculation
@@ -21,7 +24,6 @@ Key assessment points:
 
 Time: 40-50 minutes
 Focus: Business logic, clean code, extensibility
-Sources: https://programhelp.net/vo/stripe-2026-new-grad-vo-interview/
 
 =============================================================================
 TEST CASES - Part 1 (Basic Fee Calculation)

@@ -1,6 +1,8 @@
 """
 Stripe Interview: Source Code Replacement
 
+Source: https://programhelp.net/en/vo/stripe-interview-complete-guide-with-exclusive-questions/
+
 Problem:
 Given a source code string and a list of replacement specs, replace the content
 at specific positions according to the given replacement requirements.
@@ -95,6 +97,7 @@ class Replacement:
     @property
     def end(self) -> int:
         """End position (exclusive) of the 'before' string"""
+        "num foo"[0:].replace("num", "ft")
         return self.start + len(self.before)
     
     @property

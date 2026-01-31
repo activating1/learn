@@ -1,6 +1,9 @@
 """
 Stripe Interview: Currency Exchange Rate Converter
 
+Source: https://programhelp.net/en/oa/stripe-oa-questions-software-engineer/
+        https://programhelp.net/en/vo/stripe-vo-experience-from-accountant-to-stripe-offer/
+
 Problem:
 Given exchange rates between currencies, find the rate between any two currencies.
 
@@ -79,9 +82,70 @@ EDGE CASES
     - Which rate wins? Last one? Error?
 """
 
+import heapq
+from abc import abstractmethod
 from collections import defaultdict
 from typing import Optional
 from dataclasses import dataclass
+
+
+class CurrencyConversionStrategy:
+    @abstractmethod
+    def convert(self, from_curr, to_curr, currency_graph):
+        raise NotImplementedError
+
+
+class BestCurrencyConversionStrategy(CurrencyConversionStrategy):
+    def convert(self, from_curr, to_curr, currency_graph):
+        # Track best rate to reach each node
+        best_rate = defaultdict(float)  # default 0
+        best_rate[from_curr] = 1
+        
+        heap = [(-1, from_curr)]  # max-heap via negation
+        
+        while heap:
+            neg_rate, curr = heapq.heappop(heap)
+            rate = -neg_rate
+            
+            # Skip outdated entries (we found a better path already)
+            if rate < best_rate[curr]:
+                continue
+            
+            for neighbour, exchange_rate in currency_graph[curr]:
+                new_rate = rate * exchange_rate
+                # Only push if this is a BETTER rate
+                if new_rate > best_rate[neighbour]:
+                    best_rate[neighbour] = new_rate
+                    heapq.heappush(heap, (-new_rate, neighbour))
+        
+        if best_rate[to_curr] > 0:
+            return best_rate[to_curr]
+        raise Exception("Currency Conversion not possible")
+
+
+class CurrencyParser:
+    @classmethod
+    def parse(cls, currency_string) -> dict:
+        currency_graph = defaultdict(list)
+        currency_exchange_items = currency_string.split(", ")
+        for currency_exchange_item in currency_exchange_items:
+            from_curr, to_curr, rate = currency_exchange_item.split(":")
+            currency_graph[from_curr].append((to_curr, rate))
+            currency_graph[to_curr].append((from_curr, 1/rate))
+
+        return currency_graph
+
+
+class CurrencyExchangeService:
+    def __init__(self):
+        self.currency_parser = CurrencyParser
+        self.currency_graph = defaultdict(list)
+
+    def register_currency_conversion_rates(self, currency_exchange_string):
+        self.currency_graph = CurrencyParser.parse(currency_exchange_string)
+
+    def get_rate(self, from_curr, to_curr):
+        pass
 
 
 # =============================================================================

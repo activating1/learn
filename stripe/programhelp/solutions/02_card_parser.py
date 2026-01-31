@@ -1,6 +1,10 @@
 """
 Stripe Interview: Card Parser
 
+Source: General Stripe interview compilation (commonly reported question)
+        ⚠️ NOT from programhelp.net - This is a classic Stripe interview pattern
+        found in various interview prep sources (LeetCode discussions, Glassdoor)
+
 Problem:
 Given a string representing cards in format [len][card][len][card]...
 Parse and extract cards while maintaining order.

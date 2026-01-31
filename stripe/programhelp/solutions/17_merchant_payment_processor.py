@@ -1,6 +1,10 @@
 """
 Stripe Interview: Merchant & Payment Command Processor
 
+Source: https://programhelp.net/en/vo/stripe-interview-guide-sde-process-and-preparation/
+        https://programhelp.net/en/vo/stripe-vo-interview-experience-from-preparation-to-review-exclusive-questions/
+        https://programhelp.net/en/vo/stripe-vo-preparation-reflection-amp-real-world-questions/
+
 Problem:
 Simulate a basic merchant and payment system by processing commands:
 - INIT merchant_id balance: Initialize a merchant with balance
@@ -628,3 +632,114 @@ def run_tests():
 if __name__ == "__main__":
     run_tests()
 
+#
+# from abc import abstractmethod
+# from pydantic import BaseModel
+#
+#
+# class CommandType(Enum):
+#     INIT = "INIT"
+#     CREATE = "CREATE"
+#     COMPLETE = "COMPLETE"
+#
+#
+# class CommandInput(BaseModel):
+#     type: CommandType
+#     merchant: str
+#     payment: Optional[str] = None
+#     amount: Optional[float] = None
+#     idempotency_key: Optional[str] = None
+#
+#
+# class Command:
+#     @abstractmethod
+#     def execute(self, command_input, merchants):
+#         pass
+#
+#
+# class InitCommand(Command):
+#     def execute(self, command_input: CommandInput, merchants):
+#         merchants[command_input.merchant] = Merchant(
+#             name=command_input.merchant,
+#             balance=command_input.amount,
+#             payments=[]
+#         )
+#
+#
+# class CreateCommand(Command):
+#     def execute(self, command_input: CommandInput, merchants):
+#         if command_input.merchant not in merchants:
+#             raise Exception("Merchant not found")
+#
+#         merchant = merchants[command_input.merchant]
+#
+#         if command_input.payment in merchant.payments:
+#             raise Exception("Payment already processed")
+#
+#         merchant.balance += command_input.amount
+#         merchant.payments.append(command_input.payment)
+#
+#
+# class CommandFactory:
+#     def get_command_executor(self, command):
+#         return {
+#             CommandType.INIT: InitCommand,
+#             CommandType.CREATE: CreateCommand
+#         }.get(command)
+#
+#
+# class Merchant(BaseModel):
+#     name: str
+#     balance: float
+#     payments: list
+#
+#
+# class CommandParser:
+#     @classmethod
+#     def parse(cls, command):
+#         items = command.split(" ")
+#         if items[0] == CommandType.CREATE.value:
+#             return CommandInput(
+#                 type=CommandType.CREATE,
+#                 payment=items[1],
+#                 merchant=items[2],
+#                 amount=items[3],
+#                 idempotency_key=items[4] if len(items)>4 else None
+#             )
+#         elif items[0] == CommandType.INIT.value:
+#             return CommandInput(
+#                 type=CommandType.INIT,
+#                 merchant=items[1],
+#                 amount=items[2]
+#             )
+#         return None
+#
+#
+# class PaymentProcessor:
+#     def __init__(self):
+#         self.merchants = {}
+#         self.command_factory = CommandFactory()
+#
+#     def parse_commands(self, commands):
+#         return [CommandParser.parse(command=command) for command in commands]
+#
+#     def execute_command(self, command_input: CommandInput):
+#         command_executor = self.command_factory.get_command_executor(command=command_input.type)
+#         command_executor().execute(command_input, self.merchants)
+#
+#     def process(self, commands):
+#         command_inputs = self.parse_commands(commands)
+#         for command_input in command_inputs:
+#             self.execute_command(command_input)
+#
+#         return self.merchants
+#
+#
+# commands11 = [
+#     "INIT m1 1000",
+#     "CREATE p1 m1 200 --idempotency-key=req123",
+#     "CREATE p2 m1 200 --idempotency-key=req123",  # Duplicate
+#     "INIT m2 1000",
+#     "CREATE p1 m2 200 --idempotency-key=req123",
+# ]
+# print(PaymentProcessor().process(commands11))

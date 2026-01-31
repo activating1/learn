@@ -1,6 +1,10 @@
 """
 Stripe Interview: Payment Schedule Calculator
 
+Source: Generic business logic question (NOT directly from programhelp.net)
+        Note: This is a common fintech interview pattern, not scraped from a specific article.
+        Related topic in: https://programhelp.net/en/vo/stripe-interview-process-guide-2026-full-breakdown/
+
 Problem:
 Given a merchant's settlement cycle (e.g., T+2, every Friday), calculate the 
 payment date for a given transaction. Handle weekends and holidays.
@@ -647,3 +651,77 @@ if __name__ == "__main__":
     print("All tests passed! ✓")
     print("=" * 60)
 
+#
+# from pydantic import BaseModel
+#
+# class WeekDay(Enum):
+#     MONDAY = "Monday"
+#     TUESDAY = "Tuesday"
+#     WEDNESDAY = "Wednesday"
+#     THURSDAY = "Thursday"
+#     FRIDAY = "Friday"
+#     SATURDAY = "Saturday"
+#     SUNDAY = "Sunday"
+#
+# class Holiday(BaseModel):
+#     day: date
+#     name: str
+#
+# class Transaction(BaseModel):
+#     day: date
+#     weekday: str
+#
+# class SettlementCycleType(Enum):
+#     TPlusN = "TplusN"
+#     WEEKLY = "Weekly"
+#     MONTHLY = "Monthly"
+#
+# class SettlementCycle(BaseModel):
+#     cycle_type: SettlementCycleType
+#     day_of_month: Optional[int] = None
+#     day_of_week: Optional[int] = None
+#     number_of_day: Optional[int] = None
+#
+#
+# class NextWorkingDayComputer:
+#     WEEKDAY_TO_DAY_ENUM = {
+#         0: WeekDay.MONDAY,
+#         1: WeekDay.TUESDAY,
+#         2: WeekDay.WEDNESDAY,
+#         3: WeekDay.THURSDAY,
+#         4: WeekDay.FRIDAY,
+#         5: WeekDay.SATURDAY,
+#         6: WeekDay.SUNDAY
+#     }
+#     HOLIDAYS = {
+#         date(day=1, month=1, year=2026): Holiday(day=date(day=1, month=1, year=2026), name="New Year")
+#     }
+#
+#     def next_working_day(self, current_date: date):
+#         while current_date.weekday() > 4 or current_date in self.HOLIDAYS:
+#             current_date = current_date + timedelta(days=1)
+#
+#         return current_date
+#
+#
+# class PaymentScheduleComputer:
+#     def __init__(self):
+#         self.next_working_day_computer = NextWorkingDayComputer()
+#
+#     def parse(self, _transaction, cycle):
+#         transaction = Transaction(day=_transaction.split(" ")[-1], weekday=_transaction.split(" ")[0])
+#         cycle =
+#
+
+"""
+Parse input
+get date
+if T+N
+you add n days in date
+then increase it until it becomes week day
+if week
+first find the week day
+then increase it until it becomes week day
+if month
+you first check if current date is lesser than then given monthly
+"""
