@@ -336,6 +336,279 @@ Reed-Solomon codes are based on **polynomial interpolation over finite fields (G
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
+### Worked Example: 8-Byte "Image" with 2+2 RS Encoding
+
+Let's trace the **complete journey** with real numbers to understand how Reed-Solomon works byte-by-byte.
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│              COMPLETE WORKED EXAMPLE: RS(2,2) ENCODING                   │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   Configuration: k=2 data, m=2 parity, n=4 total                        │
+│   Can lose any 2 fragments and still recover!                           │
+│                                                                          │
+│   Original "Image": 8 bytes (PNG header)                                │
+│   [137, 80, 78, 71, 13, 10, 26, 10]                                     │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Step 1: Split into k=2 Data Blocks**
+
+```
+Original 8 bytes split into 2 blocks of 4 bytes each:
+
+Block D₁ = [137, 80, 78, 71]    ← bytes 0-3
+Block D₂ = [13, 10, 26, 10]     ← bytes 4-7
+```
+
+**Step 2: Process Position-by-Position (Vertical Processing)**
+
+The key insight is that we process **vertically**, not horizontally:
+
+```
+           Position:    0      1      2      3
+                       ─────  ─────  ─────  ─────
+Block D₁ (coeff c₀):   137     80     78     71
+Block D₂ (coeff c₁):    13     10     26     10
+                       ─────  ─────  ─────  ─────
+                         │      │      │      │
+                         ▼      ▼      ▼      ▼
+                       Poly   Poly   Poly   Poly
+                        P₀     P₁     P₂     P₃
+
+Each column becomes its own polynomial!
+```
+
+**Step 3: Build Polynomial for Each Position**
+
+```
+Position 0: coefficients c₀ = 137, c₁ = 13  →  P₀(x) = 137 + 13x
+Position 1: coefficients c₀ = 80,  c₁ = 10  →  P₁(x) = 80 + 10x
+Position 2: coefficients c₀ = 78,  c₁ = 26  →  P₂(x) = 78 + 26x
+Position 3: coefficients c₀ = 71,  c₁ = 10  →  P₃(x) = 71 + 10x
+```
+
+**Step 4: Evaluate Each Polynomial at n=4 Points**
+
+We evaluate at x = 0, 1, 2, 3:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│   Position 0: P₀(x) = 137 + 13x                                         │
+│   ─────────────────────────────                                         │
+│   P₀(0) = 137 + 13(0) = 137                                             │
+│   P₀(1) = 137 + 13(1) = 150                                             │
+│   P₀(2) = 137 + 13(2) = 163                                             │
+│   P₀(3) = 137 + 13(3) = 176                                             │
+│                                                                          │
+│   Position 1: P₁(x) = 80 + 10x                                          │
+│   ────────────────────────────                                          │
+│   P₁(0) = 80 + 10(0) = 80                                               │
+│   P₁(1) = 80 + 10(1) = 90                                               │
+│   P₁(2) = 80 + 10(2) = 100                                              │
+│   P₁(3) = 80 + 10(3) = 110                                              │
+│                                                                          │
+│   Position 2: P₂(x) = 78 + 26x                                          │
+│   ────────────────────────────                                          │
+│   P₂(0) = 78 + 26(0) = 78                                               │
+│   P₂(1) = 78 + 26(1) = 104                                              │
+│   P₂(2) = 78 + 26(2) = 130                                              │
+│   P₂(3) = 78 + 26(3) = 156                                              │
+│                                                                          │
+│   Position 3: P₃(x) = 71 + 10x                                          │
+│   ────────────────────────────                                          │
+│   P₃(0) = 71 + 10(0) = 71                                               │
+│   P₃(1) = 71 + 10(1) = 81                                               │
+│   P₃(2) = 71 + 10(2) = 91                                               │
+│   P₃(3) = 71 + 10(3) = 101                                              │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Step 5: Assemble the 4 Fragments**
+
+Now read **horizontally** - each fragment gets one evaluation from each position:
+
+```
+                    Position:  0     1     2     3
+                              ───   ───   ───   ───
+Fragment 1 (x=0 evals):      137    80    78    71   → Store on Server 1
+Fragment 2 (x=1 evals):      150    90   104    81   → Store on Server 2
+Fragment 3 (x=2 evals):      163   100   130    91   → Store on Server 3
+Fragment 4 (x=3 evals):      176   110   156   101   → Store on Server 4
+```
+
+**Step 6: DISASTER! Servers 1 and 3 Die**
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                                                                          │
+│                    Position:  0     1     2     3                        │
+│                              ───   ───   ───   ───                       │
+│   Fragment 1 (x=0):          💀    💀    💀    💀   ← LOST!              │
+│   Fragment 2 (x=1):         150    90   104    81   ✓ Available          │
+│   Fragment 3 (x=2):          💀    💀    💀    💀   ← LOST!              │
+│   Fragment 4 (x=3):         176   110   156   101   ✓ Available          │
+│                                                                          │
+│   We have 2 fragments. We need k=2 to recover. Just enough!             │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Step 7: Recovery - Reconstruct Each Position Using Lagrange Interpolation**
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│   RECOVER POSITION 0:                                                    │
+│   ═══════════════════                                                    │
+│   Known points: (1, 150) and (3, 176)                                   │
+│   Find P₀(x) = c₀ + c₁x where c₀ is our data!                          │
+│                                                                          │
+│   Lagrange interpolation:                                                │
+│   P₀(x) = 150 × (x-3)/(1-3) + 176 × (x-1)/(3-1)                        │
+│         = 150 × (x-3)/(-2) + 176 × (x-1)/(2)                            │
+│         = -75(x-3) + 88(x-1)                                            │
+│         = -75x + 225 + 88x - 88                                         │
+│         = 13x + 137                                                      │
+│                                                                          │
+│   Result: c₀ = 137 ✓  c₁ = 13 ✓                                         │
+│   Original byte at D₁[0] = 137 ✓                                        │
+│   Original byte at D₂[0] = 13 ✓                                         │
+│                                                                          │
+├─────────────────────────────────────────────────────────────────────────┤
+│   RECOVER POSITION 1:                                                    │
+│   ═══════════════════                                                    │
+│   Known points: (1, 90) and (3, 110)                                    │
+│                                                                          │
+│   P₁(x) = 90 × (x-3)/(-2) + 110 × (x-1)/(2)                            │
+│         = -45(x-3) + 55(x-1)                                            │
+│         = -45x + 135 + 55x - 55                                         │
+│         = 10x + 80                                                       │
+│                                                                          │
+│   Result: c₀ = 80 ✓  c₁ = 10 ✓                                          │
+│   Original byte at D₁[1] = 80 ✓                                         │
+│   Original byte at D₂[1] = 10 ✓                                         │
+│                                                                          │
+├─────────────────────────────────────────────────────────────────────────┤
+│   RECOVER POSITION 2:                                                    │
+│   ═══════════════════                                                    │
+│   Known points: (1, 104) and (3, 156)                                   │
+│                                                                          │
+│   P₂(x) = 104 × (x-3)/(-2) + 156 × (x-1)/(2)                           │
+│         = -52(x-3) + 78(x-1)                                            │
+│         = -52x + 156 + 78x - 78                                         │
+│         = 26x + 78                                                       │
+│                                                                          │
+│   Result: c₀ = 78 ✓  c₁ = 26 ✓                                          │
+│   Original byte at D₁[2] = 78 ✓                                         │
+│   Original byte at D₂[2] = 26 ✓                                         │
+│                                                                          │
+├─────────────────────────────────────────────────────────────────────────┤
+│   RECOVER POSITION 3:                                                    │
+│   ═══════════════════                                                    │
+│   Known points: (1, 81) and (3, 101)                                    │
+│                                                                          │
+│   P₃(x) = 81 × (x-3)/(-2) + 101 × (x-1)/(2)                            │
+│         = -40.5(x-3) + 50.5(x-1)                                        │
+│         = -40.5x + 121.5 + 50.5x - 50.5                                 │
+│         = 10x + 71                                                       │
+│                                                                          │
+│   Result: c₀ = 71 ✓  c₁ = 10 ✓                                          │
+│   Original byte at D₁[3] = 71 ✓                                         │
+│   Original byte at D₂[3] = 10 ✓                                         │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Step 8: Reassemble Original Data**
+
+```
+Recovered D₁ = [137, 80, 78, 71]  ✓
+Recovered D₂ = [13, 10, 26, 10]   ✓
+
+Concatenate: D₁ ++ D₂ = [137, 80, 78, 71, 13, 10, 26, 10]
+
+EXACT MATCH with original image! 🎉
+```
+
+**Visual: Why This Works - The Geometry**
+
+```
+For Position 0, we're finding a line through points:
+
+      y (value)
+      │
+  176 ┤                 ●  (3, 176) ← Fragment 4
+      │              ╱
+  163 ┤           ●     (2, 163) ← Fragment 3 [LOST]
+      │        ╱
+  150 ┤     ●           (1, 150) ← Fragment 2
+      │  ╱
+  137 ┤●                (0, 137) ← Fragment 1 [LOST]
+      │
+      └──┬────┬────┬────► x
+         0    1    2    3
+
+The line P₀(x) = 137 + 13x passes through ALL points.
+
+With ANY 2 points, you can find the unique line.
+The y-intercept (137) and slope (13) ARE your original data!
+```
+
+**Complete Journey Summary**
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                           COMPLETE JOURNEY                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│  ORIGINAL DATA (8 bytes)                                                 │
+│  [137, 80, 78, 71, 13, 10, 26, 10]                                      │
+│           │                                                              │
+│           ▼                                                              │
+│  SPLIT INTO k=2 BLOCKS                                                   │
+│  D₁=[137,80,78,71]  D₂=[13,10,26,10]                                    │
+│           │                                                              │
+│           ▼                                                              │
+│  FOR EACH POSITION (4 times):                                            │
+│     • Take vertical slice (one byte from each block)                     │
+│     • Build polynomial: P(x) = D₁[pos] + D₂[pos]·x                      │
+│     • Evaluate at n=4 points                                             │
+│           │                                                              │
+│           ▼                                                              │
+│  4 FRAGMENTS (each 4 bytes):                                             │
+│  F1=[137,80,78,71]   F2=[150,90,104,81]                                 │
+│  F3=[163,100,130,91] F4=[176,110,156,101]                               │
+│           │                                                              │
+│           ▼                                                              │
+│  STORE ON 4 DIFFERENT SERVERS                                            │
+│           │                                                              │
+│           ▼                                                              │
+│  💥 DISASTER: Servers 1 & 3 fail                                        │
+│           │                                                              │
+│           ▼                                                              │
+│  RECOVERY (with F2 and F4 only):                                         │
+│     • For each position: have 2 points on the polynomial                 │
+│     • 2 points → unique line → recover coefficients                      │
+│     • Coefficients ARE the original data bytes!                          │
+│           │                                                              │
+│           ▼                                                              │
+│  RECOVERED: [137, 80, 78, 71, 13, 10, 26, 10] ✓                         │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Scaling to Real Images**
+
+For a **12MB image** with RS(8,4):
+- Split into 8 data blocks of 1.5MB each
+- Each block has 1,572,864 byte positions
+- This exact process runs **1,572,864 times** (once per position)
+- Each position is independent → can run in parallel!
+- The math guarantees: any 8 of 12 fragments can recover the original
+
 ### Why Galois Fields?
 
 Real numbers would cause precision issues. Reed-Solomon uses **GF(2^8)** (256 elements) or **GF(2^16)**:
@@ -843,6 +1116,7 @@ The next deep dive covers **Metadata at Scale**:
 - Efficient prefix listing
 
 *[← Previous: Data Partitioning](./04a-deep-dive-data-partitioning.md) | [Next: Metadata at Scale →](./04c-deep-dive-metadata.md)*
+
 
 
 

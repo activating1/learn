@@ -1,7 +1,7 @@
-I want you to create a comprehensive High-Level Design (HLD) for a Scalable Social Network (Twitter-Like) system.
+I want you to create a comprehensive High-Level Design (HLD) for a Scalable Warkato or Zapier like system.
 
 ## Scope
-The scope includes posting tweets, following users, and generating timelines/feed for users, include other critcial requirements as per your understanding.
+The scope includes all important fnctionalities of this system as per your understanding.
 
 ## Structure Requirements
 Follow this exact flow (Hello Interview style):

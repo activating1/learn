@@ -177,3 +177,8 @@ Begin with [Requirements & Entities](./hld/01-requirements-and-entities.md) to u
 
 
 
+
+
+
+
+

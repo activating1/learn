@@ -198,6 +198,69 @@ def get_shard(partition: int, partition_map: Dict) -> ShardInfo:
     return partition_map[partition]
 ```
 
+### Worked Example: Partitioning in Action
+
+Let's trace exactly how 5 objects from the same bucket get distributed across partitions:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│           WORKED EXAMPLE: PARTITION KEY CALCULATION                      │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   Bucket: "my-photos"                                                    │
+│   Objects: 5 image files                                                │
+│   Total Partitions: 10,000                                              │
+│   Shards: 100 (each shard handles 100 partitions)                       │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   Object 1: "my-photos/vacation/beach.jpg"                              │
+│   ─────────────────────────────────────────                             │
+│   full_key = "my-photos/vacation/beach.jpg"                             │
+│   SHA256(full_key) = "a3f2b1c4d5e6..." (hex)                           │
+│   First 4 bytes as int = 2,748,391,236                                  │
+│   partition = 2,748,391,236 % 10,000 = 1,236                           │
+│   shard = partition // 100 = Shard 12                                   │
+│                                                                          │
+│   Object 2: "my-photos/vacation/sunset.jpg"                             │
+│   ─────────────────────────────────────────                             │
+│   full_key = "my-photos/vacation/sunset.jpg"                            │
+│   SHA256(full_key) = "7e8f9a0b1c2d..." (hex)                           │
+│   First 4 bytes as int = 2,123,456,789                                  │
+│   partition = 2,123,456,789 % 10,000 = 6,789                           │
+│   shard = partition // 100 = Shard 67                                   │
+│                                                                          │
+│   Object 3: "my-photos/vacation/hotel.jpg"                              │
+│   ─────────────────────────────────────────                             │
+│   partition = 4,521  →  Shard 45                                        │
+│                                                                          │
+│   Object 4: "my-photos/family/birthday.jpg"                             │
+│   ─────────────────────────────────────────                             │
+│   partition = 892  →  Shard 8                                           │
+│                                                                          │
+│   Object 5: "my-photos/family/dinner.jpg"                               │
+│   ─────────────────────────────────────────                             │
+│   partition = 3,217  →  Shard 32                                        │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   RESULT: Even distribution!                                             │
+│   ══════════════════════════                                             │
+│                                                                          │
+│   Objects from SAME folder ("vacation/") end up on DIFFERENT shards:   │
+│   • beach.jpg   → Shard 12                                              │
+│   • sunset.jpg  → Shard 67                                              │
+│   • hotel.jpg   → Shard 45                                              │
+│                                                                          │
+│   This is BY DESIGN for the primary index!                              │
+│   Prevents hot spots even if one folder has millions of objects.        │
+│                                                                          │
+│   ⚠️ PROBLEM: What about LIST prefix="vacation/"?                       │
+│      We'd need to query ALL 100 shards! → See Dual Index below          │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
 ### Sort Key for Efficient Queries
 
 Within each partition, data is sorted by a compound key:
@@ -340,6 +403,1181 @@ LIST operations must:
 │                                                                          │
 │   LIST with prefix="images/" now queries ~256 partitions maximum        │
 │   (vs 10,000 partitions without sub-partitioning)                       │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### 🔑 The Sort Key: The Core Concept That Makes Everything Work
+
+Before diving into storage mechanics, let's **really understand the sort key** - it's the single most important concept.
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                   WHAT IS A SORT KEY?                                    │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   Think of a DICTIONARY or PHONE BOOK:                                  │
+│                                                                          │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │                                                                │    │
+│   │   Aaron      → Page 1                                          │    │
+│   │   Adams      → Page 2                                          │    │
+│   │   Anderson   → Page 5                                          │    │
+│   │   ...                                                          │    │
+│   │   Smith      → Page 892                                        │    │
+│   │   Smithson   → Page 893                                        │    │
+│   │   ...                                                          │    │
+│   │   Zack       → Page 1247                                       │    │
+│   │                                                                │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   The NAME is the SORT KEY. Because it's sorted:                        │
+│   • You can JUMP to "S" section instantly (binary search)              │
+│   • All "Smith*" names are NEXT TO EACH OTHER                          │
+│   • You don't scan the whole book to find "Smithson"                   │
+│                                                                          │
+│   Same concept for S3 object keys!                                      │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         SORT KEY IN S3: THE OBJECT KEY IS THE SORT KEY                   │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   In our listing index:                                                  │
+│   • PARTITION KEY = which shard (bucket hash)                           │
+│   • SORT KEY = the object key string                                    │
+│                                                                          │
+│   The MAGIC: Data is stored in SORT KEY ORDER on disk!                  │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   EXAMPLE: Bucket "my-photos" has these files:                          │
+│                                                                          │
+│   User uploads in this order:          Stored in THIS order:            │
+│   ─────────────────────────           ────────────────────              │
+│   1. vacation/hotel.jpg                family/birthday.jpg     (f < p)  │
+│   2. profile.jpg                       family/wedding.jpg      (f < p)  │
+│   3. vacation/beach.jpg                profile.jpg             (p < v)  │
+│   4. family/birthday.jpg               vacation/beach.jpg      (v...)   │
+│   5. family/wedding.jpg                vacation/day1/a.jpg              │
+│   6. vacation/day1/b.jpg               vacation/day1/b.jpg              │
+│   7. vacation/day1/a.jpg               vacation/hotel.jpg               │
+│                                                                          │
+│   UPLOAD ORDER DOESN'T MATTER!                                          │
+│   Data is ALWAYS sorted by key (lexicographic/alphabetical order)       │
+│                                                                          │
+│   String comparison: "f" < "p" < "v" (by ASCII/Unicode value)          │
+│   So "family/*" comes before "profile*" comes before "vacation/*"       │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         HOW SORTED STORAGE WORKS: THE ACTUAL DATA STRUCTURE              │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   DATA STRUCTURE: Sorted String Table (SSTable) backed by B+ Tree       │
+│                                                                          │
+│   Think of it as a SORTED ARRAY with an INDEX:                          │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   CONCEPTUAL VIEW (Simplified):                                         │
+│                                                                          │
+│        Index                              Data (sorted by key)          │
+│   ┌─────────────┐                    ┌─────────────────────────┐        │
+│   │ "f" → pos 0 │ ─────────────────► │ 0: family/birthday.jpg  │        │
+│   │ "p" → pos 2 │ ──────────┐        │ 1: family/wedding.jpg   │        │
+│   │ "v" → pos 3 │ ────┐     │        │ 2: profile.jpg          │ ◄──────│
+│   └─────────────┘     │     └──────► │ 3: vacation/beach.jpg   │ ◄──────│
+│                       │              │ 4: vacation/day1/a.jpg  │        │
+│                       │              │ 5: vacation/day1/b.jpg  │        │
+│                       └────────────► │ 6: vacation/hotel.jpg   │        │
+│                                      └─────────────────────────┘        │
+│                                                                          │
+│   The INDEX tells you: "Keys starting with 'v' begin at position 3"    │
+│   Then you read SEQUENTIALLY from position 3                            │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   ACTUAL IMPLEMENTATION (B+ Tree / LSM Tree):                           │
+│                                                                          │
+│   Level 0 (Sparse Index - in memory):                                   │
+│   ┌─────────────────────────────────────────────────────────────────┐   │
+│   │    "family/"         "profile"         "vacation/"              │   │
+│   │        │                 │                  │                   │   │
+│   │        ▼                 ▼                  ▼                   │   │
+│   └─────────────────────────────────────────────────────────────────┘   │
+│            │                 │                  │                       │
+│            ▼                 ▼                  ▼                       │
+│   Level 1 (Leaf Nodes - on disk, SORTED):                              │
+│   ┌──────────────┐   ┌──────────────┐   ┌──────────────────────────┐   │
+│   │family/       │   │profile.jpg   │   │vacation/beach.jpg        │   │
+│   │birthday.jpg  │   │ size: 500KB  │   │vacation/day1/a.jpg       │   │
+│   │ size: 2MB    │   │ etag: "ghi"  │   │vacation/day1/b.jpg       │   │
+│   │ etag: "abc"  │   │ mod: 170674..│   │vacation/hotel.jpg        │   │
+│   │ mod: 170674..│   │              │   │ (all sorted!)            │   │
+│   │              │   │              │   │                          │   │
+│   │family/       │   │              │   │                          │   │
+│   │wedding.jpg   │   │              │   │                          │   │
+│   │ size: 3MB    │   │              │   │                          │   │
+│   └──────────────┘   └──────────────┘   └──────────────────────────┘   │
+│   ▲                                                                     │
+│   └── Leaf nodes are stored SEQUENTIALLY on disk                       │
+│       Reading "family/*" = sequential disk read (FAST!)                │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         THE SEEK OPERATION: Finding Your Starting Point                  │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   GOAL: Find all objects starting with "vacation/"                      │
+│                                                                          │
+│   OPERATION: Seek("vacation/")                                          │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   STEP-BY-STEP BINARY SEARCH:                                           │
+│                                                                          │
+│   Our sorted data (7 items):                                            │
+│   ┌─────┬───────────────────────────────────────────────────────────┐   │
+│   │ idx │ sort_key                                                  │   │
+│   ├─────┼───────────────────────────────────────────────────────────┤   │
+│   │  0  │ family/birthday.jpg                                       │   │
+│   │  1  │ family/wedding.jpg                                        │   │
+│   │  2  │ profile.jpg                                               │   │
+│   │  3  │ vacation/beach.jpg       ◄── TARGET: first "vacation/*"  │   │
+│   │  4  │ vacation/day1/a.jpg                                       │   │
+│   │  5  │ vacation/day1/b.jpg                                       │   │
+│   │  6  │ vacation/hotel.jpg                                        │   │
+│   └─────┴───────────────────────────────────────────────────────────┘   │
+│                                                                          │
+│   BINARY SEARCH for "vacation/":                                        │
+│   ─────────────────────────────                                         │
+│                                                                          │
+│   Round 1: Check middle (idx 3)                                         │
+│   ┌─────────────────────────────────────────────────────────────────┐   │
+│   │  0    1    2    3    4    5    6                                │   │
+│   │  ─    ─    ─    ▲    ─    ─    ─                                │   │
+│   │                 │                                                │   │
+│   │    Compare: "vacation/beach.jpg" vs "vacation/"                 │   │
+│   │    Result: "vacation/beach.jpg" >= "vacation/" ✓                │   │
+│   │    Action: Found a match! But is this the FIRST one?            │   │
+│   │            Search left half to find earlier matches             │   │
+│   └─────────────────────────────────────────────────────────────────┘   │
+│                                                                          │
+│   Round 2: Check left half middle (idx 1)                               │
+│   ┌─────────────────────────────────────────────────────────────────┐   │
+│   │  0    1    2                                                    │   │
+│   │  ─    ▲    ─                                                    │   │
+│   │       │                                                         │   │
+│   │    Compare: "family/wedding.jpg" vs "vacation/"                 │   │
+│   │    Result: "family/wedding.jpg" < "vacation/"                   │   │
+│   │    Action: Target is to the RIGHT                               │   │
+│   └─────────────────────────────────────────────────────────────────┘   │
+│                                                                          │
+│   Round 3: Check idx 2                                                  │
+│   ┌─────────────────────────────────────────────────────────────────┐   │
+│   │       2                                                         │   │
+│   │       ▲                                                         │   │
+│   │       │                                                         │   │
+│   │    Compare: "profile.jpg" vs "vacation/"                        │   │
+│   │    Result: "profile.jpg" < "vacation/"                          │   │
+│   │    Action: Target is to the RIGHT → idx 3 is the answer!        │   │
+│   └─────────────────────────────────────────────────────────────────┘   │
+│                                                                          │
+│   RESULT: First "vacation/*" key is at index 3                          │
+│   COMPARISONS: Only 3! (log₂(7) ≈ 3)                                   │
+│                                                                          │
+│   For 1 MILLION objects: log₂(1,000,000) ≈ 20 comparisons!             │
+│   For 1 BILLION objects: log₂(1,000,000,000) ≈ 30 comparisons!         │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         THE SCAN OPERATION: Reading Sequential Data                      │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   After Seek("vacation/"), we're at index 3.                            │
+│   Now SCAN forward until keys no longer match prefix.                   │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   SCAN ALGORITHM:                                                        │
+│                                                                          │
+│   position = 3  (from seek)                                             │
+│   results = []                                                           │
+│   prefix = "vacation/"                                                   │
+│                                                                          │
+│   ┌─────────────────────────────────────────────────────────────────┐   │
+│   │                                                                 │   │
+│   │  while position < total_keys:                                   │   │
+│   │      key = data[position]                                       │   │
+│   │                                                                 │   │
+│   │      if NOT key.startswith(prefix):                             │   │
+│   │          break  # No more matches, stop scanning               │   │
+│   │                                                                 │   │
+│   │      results.append(key)                                        │   │
+│   │      position += 1                                              │   │
+│   │                                                                 │   │
+│   └─────────────────────────────────────────────────────────────────┘   │
+│                                                                          │
+│   EXECUTION TRACE:                                                       │
+│                                                                          │
+│   ┌─────┬───────────────────────────┬──────────────────────────────┐    │
+│   │ pos │ key                       │ action                       │    │
+│   ├─────┼───────────────────────────┼──────────────────────────────┤    │
+│   │  3  │ vacation/beach.jpg        │ starts with "vacation/" ✓   │    │
+│   │     │                           │ → add to results             │    │
+│   ├─────┼───────────────────────────┼──────────────────────────────┤    │
+│   │  4  │ vacation/day1/a.jpg       │ starts with "vacation/" ✓   │    │
+│   │     │                           │ → add to results             │    │
+│   ├─────┼───────────────────────────┼──────────────────────────────┤    │
+│   │  5  │ vacation/day1/b.jpg       │ starts with "vacation/" ✓   │    │
+│   │     │                           │ → add to results             │    │
+│   ├─────┼───────────────────────────┼──────────────────────────────┤    │
+│   │  6  │ vacation/hotel.jpg        │ starts with "vacation/" ✓   │    │
+│   │     │                           │ → add to results             │    │
+│   ├─────┼───────────────────────────┼──────────────────────────────┤    │
+│   │  7  │ (end of data)             │ STOP                         │    │
+│   └─────┴───────────────────────────┴──────────────────────────────┘    │
+│                                                                          │
+│   RESULT: 4 keys found, read sequentially                               │
+│                                                                          │
+│   WHY SEQUENTIAL IS FAST:                                                │
+│   ════════════════════════                                               │
+│   • Data stored contiguously on disk                                    │
+│   • One disk seek to position 3                                         │
+│   • Then read bytes 3→4→5→6 without seeking                            │
+│   • SSD sequential read: ~500 MB/s                                      │
+│   • Reading 4 entries (~400 bytes): < 0.001ms                          │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         COMPLETE EXAMPLE: User Browses "vacation/" Folder                │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   USER: Clicks on "vacation/" folder in S3 Console                      │
+│   API:  LIST bucket="my-photos" prefix="vacation/" delimiter="/"        │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   DISK STORAGE (sorted by sort_key):                                    │
+│                                                                          │
+│   Byte offset on disk:                                                   │
+│   0         100       200       300       400       500       600       │
+│   │─────────│─────────│─────────│─────────│─────────│─────────│         │
+│   │ family/ │ family/ │ profile │vacation/│vacation/│vacation/│vacation/│
+│   │birthday │ wedding │  .jpg   │beach.jpg│day1/a   │day1/b   │hotel.jpg│
+│   │─────────│─────────│─────────│─────────│─────────│─────────│─────────│
+│   ▲                             ▲                               ▲        │
+│   │                             │                               │        │
+│   start                     SEEK here                       STOP here   │
+│                            (offset 300)                    (scan ends)  │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   STEP 1: SEEK("vacation/")                                             │
+│   ─────────────────────────                                             │
+│   • Binary search index to find "vacation/"                             │
+│   • Result: data starts at byte offset 300                              │
+│   • Disk operation: 1 seek (move disk head to position 300)             │
+│   • Time: ~0.1ms (SSD)                                                  │
+│                                                                          │
+│   STEP 2: SCAN with delimiter="/"                                       │
+│   ────────────────────────────────                                      │
+│   • Read bytes sequentially from offset 300                             │
+│   • For each key, check: is there a "/" AFTER "vacation/"?             │
+│                                                                          │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │                                                                │    │
+│   │ Key: "vacation/beach.jpg"                                      │    │
+│   │      Remove prefix: "beach.jpg"                                │    │
+│   │      Contains "/"? NO → It's a FILE                           │    │
+│   │      Action: Add to Contents                                   │    │
+│   │                                                                │    │
+│   │ Key: "vacation/day1/a.jpg"                                     │    │
+│   │      Remove prefix: "day1/a.jpg"                               │    │
+│   │      Contains "/"? YES at position 4 → It's in a FOLDER       │    │
+│   │      Extract folder: "day1/"                                   │    │
+│   │      Action: Add "vacation/day1/" to CommonPrefixes            │    │
+│   │              SKIP all remaining "vacation/day1/*" keys         │    │
+│   │                                                                │    │
+│   │ Key: "vacation/day1/b.jpg"                                     │    │
+│   │      SKIP (already counted day1/ folder)                       │    │
+│   │                                                                │    │
+│   │ Key: "vacation/hotel.jpg"                                      │    │
+│   │      Remove prefix: "hotel.jpg"                                │    │
+│   │      Contains "/"? NO → It's a FILE                           │    │
+│   │      Action: Add to Contents                                   │    │
+│   │                                                                │    │
+│   │ Next key: (end or doesn't start with "vacation/")              │    │
+│   │      STOP scanning                                              │    │
+│   │                                                                │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   STEP 3: RETURN RESULTS                                                │
+│   ──────────────────────                                                │
+│   {                                                                      │
+│     "CommonPrefixes": [{"Prefix": "vacation/day1/"}],                   │
+│     "Contents": [                                                        │
+│       {"Key": "vacation/beach.jpg", "Size": 2621440},                   │
+│       {"Key": "vacation/hotel.jpg", "Size": 2306867}                    │
+│     ]                                                                    │
+│   }                                                                      │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   PERFORMANCE SUMMARY:                                                   │
+│   ════════════════════                                                   │
+│   • Index lookup: O(log n) = 3 comparisons for 7 items                  │
+│   • Disk seeks: 1                                                        │
+│   • Bytes read: ~400 (4 entries × 100 bytes each)                       │
+│   • Total time: ~1-2ms                                                  │
+│                                                                          │
+│   Even with 1 MILLION objects in bucket:                                │
+│   • Index lookup: O(log n) = 20 comparisons                             │
+│   • Still just 1 disk seek!                                             │
+│   • Only read keys matching "vacation/*"                                │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         WHY SORT KEY IS MAGICAL: THE KEY INSIGHTS                        │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   INSIGHT 1: LEXICOGRAPHIC ORDERING GROUPS RELATED KEYS                 │
+│   ══════════════════════════════════════════════════════                │
+│                                                                          │
+│   Because strings are sorted alphabetically:                             │
+│                                                                          │
+│   "vacation/a" < "vacation/b" < "vacation/z" < "vacation/zz"           │
+│                                                                          │
+│   ALL keys with same prefix are CONTIGUOUS on disk!                     │
+│   ┌─────────────────────────────────────────────────────────────────┐   │
+│   │ ...                                                             │   │
+│   │ vacation/aardvark.jpg                                           │   │
+│   │ vacation/apple.jpg         ─┐                                   │   │
+│   │ vacation/banana.jpg         │                                   │   │
+│   │ vacation/beach.jpg          │ All "vacation/*" keys             │   │
+│   │ vacation/cat.jpg            │ are stored TOGETHER               │   │
+│   │ vacation/day1/morning.jpg   │ on disk!                          │   │
+│   │ vacation/day1/night.jpg     │                                   │   │
+│   │ vacation/zebra.jpg         ─┘                                   │   │
+│   │ work/document.pdf                                               │   │
+│   │ ...                                                             │   │
+│   └─────────────────────────────────────────────────────────────────┘   │
+│                                                                          │
+│                                                                          │
+│   INSIGHT 2: BINARY SEARCH = O(log n) SEEK                              │
+│   ══════════════════════════════════════════                            │
+│                                                                          │
+│   Objects in bucket │ Comparisons to find any prefix                    │
+│   ──────────────────│────────────────────────────────                   │
+│   100               │ 7                                                 │
+│   1,000             │ 10                                                │
+│   1,000,000         │ 20                                                │
+│   1,000,000,000     │ 30                                                │
+│                                                                          │
+│   A billion objects? Still just 30 comparisons to start!               │
+│                                                                          │
+│                                                                          │
+│   INSIGHT 3: SEQUENTIAL SCAN = FAST DISK I/O                            │
+│   ═══════════════════════════════════════════                           │
+│                                                                          │
+│   After finding start position, reading next keys is FAST:              │
+│                                                                          │
+│   Random disk read:    0.1ms per read (seek + read)                     │
+│   Sequential read:     0.00001ms per read (just read, no seek)          │
+│                                                                          │
+│   That's 10,000x faster for sequential reads!                           │
+│                                                                          │
+│                                                                          │
+│   INSIGHT 4: PREFIX SCAN = AUTOMATIC "FOLDER" GROUPING                  │
+│   ════════════════════════════════════════════════════                  │
+│                                                                          │
+│   Because "vacation/day1/a" and "vacation/day1/b" are adjacent:         │
+│   • Finding "vacation/day1/" folder = read 1 key, skip the rest        │
+│   • Don't need separate "folder" storage                                │
+│   • Folders are VIRTUAL - just common prefixes                          │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         SORT KEY vs PRIMARY KEY: Why We Need Both                        │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   QUESTION: Why not just use sort key for everything?                   │
+│                                                                          │
+│   ANSWER: Different operations need different orderings!                │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   OPERATION: GET "my-photos/vacation/beach.jpg"                         │
+│   ──────────────────────────────────────────────                        │
+│   Need: Find this EXACT key quickly                                     │
+│   Best: Hash the full key → O(1) lookup                                │
+│   Storage: Primary Index (partitioned by hash)                          │
+│                                                                          │
+│   OPERATION: LIST prefix="vacation/"                                    │
+│   ────────────────────────────────────                                  │
+│   Need: Find ALL keys with prefix                                       │
+│   Best: Keys sorted so "vacation/*" are together                        │
+│   Storage: Listing Index (sorted by key string)                         │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   DUAL INDEX SUMMARY:                                                    │
+│                                                                          │
+│   ┌─────────────────────────────────────────────────────────────────┐   │
+│   │                                                                 │   │
+│   │   PRIMARY INDEX              LISTING INDEX                      │   │
+│   │   ══════════════            ══════════════                      │   │
+│   │                                                                 │   │
+│   │   Partition by:             Partition by:                       │   │
+│   │   hash(bucket/key)          hash(bucket)                        │   │
+│   │                                                                 │   │
+│   │   Good for:                 Good for:                           │   │
+│   │   • GET (exact key)         • LIST (prefix scan)               │   │
+│   │   • PUT                     • "Folder" browsing                 │   │
+│   │   • DELETE                                                      │   │
+│   │                                                                 │   │
+│   │   Sort key:                 Sort key:                           │   │
+│   │   N/A (hash lookup)         object_key (sorted!)               │   │
+│   │                                                                 │   │
+│   │   Lookup: O(1)              Lookup: O(log n) + O(results)      │   │
+│   │                                                                 │   │
+│   └─────────────────────────────────────────────────────────────────┘   │
+│                                                                          │
+│   TRADE-OFF:                                                             │
+│   • Extra storage: ~10% overhead for listing index                      │
+│   • Extra write: 2 writes instead of 1                                  │
+│   • Benefit: 100x faster LIST operations!                              │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Deep Dive: Listing Index Storage & Query Mechanics
+
+Let's understand exactly how the listing index stores data and enables efficient "folder browsing":
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         LISTING INDEX: PHYSICAL STORAGE LAYOUT (LSM-Tree)               │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   IMPORTANT: S3 has NO real folders! Just keys with "/" in them.        │
+│   "Folders" are virtual - created by finding common prefixes.           │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   BUCKET: "my-photos" with these objects:                               │
+│                                                                          │
+│   vacation/beach.jpg                                                     │
+│   vacation/hotel.jpg                                                     │
+│   vacation/day1/breakfast.jpg                                            │
+│   vacation/day1/lunch.jpg                                                │
+│   vacation/day2/dinner.jpg                                               │
+│   family/birthday.jpg                                                    │
+│   family/wedding/ceremony.jpg                                            │
+│   profile.jpg                                                            │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   HOW DATA IS STORED IN LISTING SHARD:                                  │
+│   ════════════════════════════════════                                   │
+│                                                                          │
+│   The listing index uses RocksDB (LSM-Tree). Data is stored as          │
+│   sorted key-value pairs. The SORT KEY determines physical order!       │
+│                                                                          │
+│   Physical Storage (sorted by sort_key lexicographically):              │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ PARTITION: "my-photos#42"                                      │    │
+│   │                                                                │    │
+│   │ Row 0: sort_key="family/birthday.jpg"                          │    │
+│   │        value={size:2MB, etag:"abc", modified:1706745600}       │    │
+│   │                                                                │    │
+│   │ Row 1: sort_key="family/wedding/ceremony.jpg"                  │    │
+│   │        value={size:3MB, etag:"def", modified:1706745700}       │    │
+│   │                                                                │    │
+│   │ Row 2: sort_key="profile.jpg"                                  │    │
+│   │        value={size:500KB, etag:"ghi", modified:1706745800}     │    │
+│   │                                                                │    │
+│   │ Row 3: sort_key="vacation/beach.jpg"                           │    │
+│   │        value={size:2.5MB, etag:"jkl", modified:1706745900}     │    │
+│   │                                                                │    │
+│   │ Row 4: sort_key="vacation/day1/breakfast.jpg"                  │    │
+│   │        value={size:1.8MB, etag:"mno", modified:1706746000}     │    │
+│   │                                                                │    │
+│   │ Row 5: sort_key="vacation/day1/lunch.jpg"                      │    │
+│   │        value={size:2.1MB, etag:"pqr", modified:1706746100}     │    │
+│   │                                                                │    │
+│   │ Row 6: sort_key="vacation/day2/dinner.jpg"                     │    │
+│   │        value={size:1.9MB, etag:"stu", modified:1706746200}     │    │
+│   │                                                                │    │
+│   │ Row 7: sort_key="vacation/hotel.jpg"                           │    │
+│   │        value={size:2.2MB, etag:"vwx", modified:1706746300}     │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   KEY INSIGHT: Data is PHYSICALLY sorted by key string!                 │
+│   "family/" comes before "profile" comes before "vacation/"             │
+│   This enables O(log n) seek + sequential scan!                         │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         QUERY 1: LIST ROOT OF BUCKET (show "folders")                    │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   USER ACTION: Open bucket "my-photos" in console (like S3 console)     │
+│   EXPECTED: See "folders" family/, vacation/ and file profile.jpg       │
+│                                                                          │
+│   API CALL: LIST bucket="my-photos" prefix="" delimiter="/"             │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   STEP 1: Seek to start of partition                                    │
+│   ─────────────────────────────────                                     │
+│   RocksDB operation: Seek(partition="my-photos#42", sort_key="")        │
+│   Position: Row 0 (first row in sorted order)                           │
+│                                                                          │
+│   STEP 2: Scan and group by delimiter "/"                               │
+│   ──────────────────────────────────────                                │
+│                                                                          │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ SCAN ITERATION:                                                │    │
+│   │                                                                │    │
+│   │ Row 0: "family/birthday.jpg"                                   │    │
+│   │        └── Has "/" → Extract prefix "family/"                  │    │
+│   │        └── Add "family/" to CommonPrefixes (it's a "folder")  │    │
+│   │        └── SKIP all keys starting with "family/"               │    │
+│   │                                                                │    │
+│   │ Row 1: "family/wedding/ceremony.jpg"                           │    │
+│   │        └── Starts with "family/" → SKIP (already counted)     │    │
+│   │                                                                │    │
+│   │ Row 2: "profile.jpg"                                           │    │
+│   │        └── No "/" before end → It's a FILE, add to Contents   │    │
+│   │                                                                │    │
+│   │ Row 3: "vacation/beach.jpg"                                    │    │
+│   │        └── Has "/" → Extract prefix "vacation/"                │    │
+│   │        └── Add "vacation/" to CommonPrefixes                   │    │
+│   │        └── SKIP all keys starting with "vacation/"             │    │
+│   │                                                                │    │
+│   │ Row 4-7: Start with "vacation/" → SKIP                         │    │
+│   │                                                                │    │
+│   │ End of partition reached.                                       │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   RESULT:                                                                │
+│   {                                                                      │
+│     "CommonPrefixes": [                                                 │
+│       {"Prefix": "family/"},      ← Shown as 📁 folder                  │
+│       {"Prefix": "vacation/"}     ← Shown as 📁 folder                  │
+│     ],                                                                   │
+│     "Contents": [                                                        │
+│       {"Key": "profile.jpg", "Size": 512000, ...}  ← Shown as 📄 file  │
+│     ]                                                                    │
+│   }                                                                      │
+│                                                                          │
+│   UI DISPLAY:                                                            │
+│   ┌────────────────────────────┐                                        │
+│   │ 📁 my-photos/              │                                        │
+│   │ ├── 📁 family/             │                                        │
+│   │ ├── 📁 vacation/           │                                        │
+│   │ └── 📄 profile.jpg         │                                        │
+│   └────────────────────────────┘                                        │
+│                                                                          │
+│   EFFICIENCY: Only needed to READ 8 rows, not scan entire bucket!       │
+│   Even with 1 million objects, we read minimal rows.                    │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         QUERY 2: CLICK INTO "vacation/" FOLDER                           │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   USER ACTION: Click on "vacation/" folder                              │
+│   EXPECTED: See day1/, day2/ subfolders and beach.jpg, hotel.jpg files │
+│                                                                          │
+│   API CALL: LIST bucket="my-photos" prefix="vacation/" delimiter="/"   │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   STEP 1: Binary search to find start position                         │
+│   ─────────────────────────────────────────────                         │
+│                                                                          │
+│   RocksDB: Seek(partition="my-photos#42", sort_key="vacation/")         │
+│                                                                          │
+│   Binary search in sorted data:                                          │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │                                                                │    │
+│   │  Row 0: "family/birthday.jpg"          < "vacation/" ❌        │    │
+│   │  Row 1: "family/wedding/ceremony.jpg"  < "vacation/" ❌        │    │
+│   │  Row 2: "profile.jpg"                  < "vacation/" ❌        │    │
+│   │  Row 3: "vacation/beach.jpg"           >= "vacation/" ✓ FOUND! │    │
+│   │         ▲                                                      │    │
+│   │         └── Start scanning from here                           │    │
+│   │                                                                │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   Time complexity: O(log n) to find position = ~20 comparisons          │
+│   for 1 million objects!                                                 │
+│                                                                          │
+│                                                                          │
+│   STEP 2: Sequential scan from Row 3                                    │
+│   ────────────────────────────────                                      │
+│                                                                          │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ SCAN ITERATION (only vacation/* keys):                        │    │
+│   │                                                                │    │
+│   │ Row 3: "vacation/beach.jpg"                                    │    │
+│   │        └── After "vacation/", remaining = "beach.jpg"         │    │
+│   │        └── No "/" in remaining → It's a FILE                  │    │
+│   │        └── Add to Contents                                     │    │
+│   │                                                                │    │
+│   │ Row 4: "vacation/day1/breakfast.jpg"                           │    │
+│   │        └── After "vacation/", remaining = "day1/breakfast.jpg"│    │
+│   │        └── Has "/" → Extract prefix "vacation/day1/"          │    │
+│   │        └── Add "day1/" to CommonPrefixes                       │    │
+│   │        └── Remember to skip "vacation/day1/*" prefix           │    │
+│   │                                                                │    │
+│   │ Row 5: "vacation/day1/lunch.jpg"                               │    │
+│   │        └── Starts with "vacation/day1/" → SKIP                │    │
+│   │                                                                │    │
+│   │ Row 6: "vacation/day2/dinner.jpg"                              │    │
+│   │        └── After "vacation/", remaining = "day2/dinner.jpg"   │    │
+│   │        └── Has "/" → Extract prefix "vacation/day2/"          │    │
+│   │        └── Add "day2/" to CommonPrefixes                       │    │
+│   │                                                                │    │
+│   │ Row 7: "vacation/hotel.jpg"                                    │    │
+│   │        └── After "vacation/", remaining = "hotel.jpg"         │    │
+│   │        └── No "/" in remaining → It's a FILE                  │    │
+│   │        └── Add to Contents                                     │    │
+│   │                                                                │    │
+│   │ End: No more "vacation/*" keys                                 │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   RESULT:                                                                │
+│   {                                                                      │
+│     "Prefix": "vacation/",                                              │
+│     "CommonPrefixes": [                                                 │
+│       {"Prefix": "vacation/day1/"},   ← Shown as 📁 subfolder          │
+│       {"Prefix": "vacation/day2/"}    ← Shown as 📁 subfolder          │
+│     ],                                                                   │
+│     "Contents": [                                                        │
+│       {"Key": "vacation/beach.jpg", ...},  ← 📄 file                   │
+│       {"Key": "vacation/hotel.jpg", ...}   ← 📄 file                   │
+│     ]                                                                    │
+│   }                                                                      │
+│                                                                          │
+│   UI DISPLAY:                                                            │
+│   ┌────────────────────────────┐                                        │
+│   │ 📁 my-photos/vacation/     │                                        │
+│   │ ├── 📁 day1/               │                                        │
+│   │ ├── 📁 day2/               │                                        │
+│   │ ├── 📄 beach.jpg           │                                        │
+│   │ └── 📄 hotel.jpg           │                                        │
+│   └────────────────────────────┘                                        │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         WHY THIS IS SO FAST: LSM-TREE INTERNALS                          │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   LSM-TREE STRUCTURE (RocksDB):                                         │
+│   ═════════════════════════════                                          │
+│                                                                          │
+│   ┌─────────────────────────────────────────────────────────────────┐   │
+│   │                         MEMORY                                   │   │
+│   │  ┌────────────────────────────────────────────────────────────┐ │   │
+│   │  │  MemTable (sorted in-memory, ~64MB)                        │ │   │
+│   │  │  • Recent writes go here first                             │ │   │
+│   │  │  • Red-black tree or skip list (sorted!)                   │ │   │
+│   │  │  • Seek("vacation/") = O(log n) in memory                  │ │   │
+│   │  └────────────────────────────────────────────────────────────┘ │   │
+│   └─────────────────────────────────────────────────────────────────┘   │
+│                               │                                          │
+│                               ▼ (Flush when full)                       │
+│   ┌─────────────────────────────────────────────────────────────────┐   │
+│   │                          DISK                                    │   │
+│   │                                                                  │   │
+│   │  Level 0: [SSTable 1] [SSTable 2] [SSTable 3]                   │   │
+│   │           │                                                      │   │
+│   │           │ Each SSTable is SORTED and has:                     │   │
+│   │           │ • Index block (key → offset mapping)                │   │
+│   │           │ • Data blocks (actual key-value pairs)              │   │
+│   │           │ • Bloom filter (quick "key exists?" check)         │   │
+│   │           │                                                      │   │
+│   │           ▼ (Compaction merges overlapping SSTables)            │   │
+│   │                                                                  │   │
+│   │  Level 1: [SSTable A ───────────] [SSTable B ───────────]       │   │
+│   │           (non-overlapping key ranges, larger)                  │   │
+│   │                                                                  │   │
+│   │           ▼                                                      │   │
+│   │                                                                  │   │
+│   │  Level 2: [SSTable X ─────────────────────────────────────]     │   │
+│   │           (even larger, very efficient for range scans)         │   │
+│   │                                                                  │   │
+│   └─────────────────────────────────────────────────────────────────┘   │
+│                                                                          │
+│                                                                          │
+│   SEEK OPERATION: Seek("vacation/")                                     │
+│   ═════════════════════════════════                                      │
+│                                                                          │
+│   1. Check MemTable (in-memory)                                         │
+│      └── Binary search: O(log m) where m = memtable entries            │
+│                                                                          │
+│   2. Check each SSTable level:                                          │
+│      ┌────────────────────────────────────────────────────────────┐    │
+│      │ SSTable internal structure:                                 │    │
+│      │                                                             │    │
+│      │ ┌─────────────┐                                             │    │
+│      │ │ Footer      │ → Points to index block                    │    │
+│      │ └─────────────┘                                             │    │
+│      │        ▼                                                    │    │
+│      │ ┌─────────────┐                                             │    │
+│      │ │ Index Block │ → Sparse index: every Nth key              │    │
+│      │ │             │   "family/*"     → Block 0                 │    │
+│      │ │             │   "profile*"     → Block 1                 │    │
+│      │ │             │   "vacation/*"   → Block 2  ◄── FOUND!     │    │
+│      │ └─────────────┘                                             │    │
+│      │        ▼                                                    │    │
+│      │ ┌─────────────┐                                             │    │
+│      │ │ Data Block 2│ → Load only this block from disk!          │    │
+│      │ │ vacation/be │   (4KB - 64KB typically)                   │    │
+│      │ │ vacation/da │                                             │    │
+│      │ │ vacation/ho │                                             │    │
+│      │ └─────────────┘                                             │    │
+│      └────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   3. Merge results from all levels (already sorted, easy merge)        │
+│                                                                          │
+│                                                                          │
+│   TOTAL DISK I/O:                                                        │
+│   ═══════════════                                                        │
+│   • Read index blocks: ~1 per SSTable level (cached in memory)         │
+│   • Read data blocks: Only blocks containing "vacation/*" keys         │
+│   • For 1 million objects: ~3-5 disk reads total!                      │
+│                                                                          │
+│                                                                          │
+│   SEQUENTIAL SCAN AFTER SEEK:                                            │
+│   ════════════════════════════                                           │
+│   • Data is SORTED on disk                                              │
+│   • Read next key = read next bytes (no seeking!)                       │
+│   • SSDs: ~500MB/s sequential read                                      │
+│   • Read 1000 entries (~100KB): 0.2ms!                                 │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         SKIP OPTIMIZATION: CommonPrefixes Handling                       │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   When we find a CommonPrefix (folder), we can SKIP many keys:          │
+│                                                                          │
+│   SCENARIO: vacation/day1/ has 10,000 photos                            │
+│                                                                          │
+│   Without skip optimization:                                             │
+│   ──────────────────────────                                            │
+│   • Read all 10,000 "vacation/day1/*" keys                              │
+│   • Just to output: CommonPrefix: "vacation/day1/"                      │
+│   • Wasteful!                                                            │
+│                                                                          │
+│   With skip optimization:                                                │
+│   ───────────────────────                                               │
+│                                                                          │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │                                                                │    │
+│   │ Current: "vacation/day1/breakfast.jpg"                         │    │
+│   │          └── Found CommonPrefix: "vacation/day1/"              │    │
+│   │                                                                │    │
+│   │ OPTIMIZATION: Seek to first key AFTER "vacation/day1/"        │    │
+│   │                                                                │    │
+│   │ How? Seek to "vacation/day1/" + "\xFF" (highest byte)         │    │
+│   │ Or:  Seek to "vacation/day2" (next possible prefix)           │    │
+│   │                                                                │    │
+│   │ RocksDB.Seek("vacation/day2")                                  │    │
+│   │          ▼                                                     │    │
+│   │ Jumps directly to: "vacation/day2/dinner.jpg"                  │    │
+│   │                                                                │    │
+│   │ SKIPPED 9,999 keys with ONE seek operation!                    │    │
+│   │                                                                │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   RESULT: Listing "vacation/" with 10,000 files in day1/:              │
+│   • Without skip: Read 10,000+ entries                                  │
+│   • With skip: Read ~10 entries (just boundary keys)                    │
+│                                                                          │
+│   This is why S3 LIST with delimiter="/" is FAST even for huge folders!│
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│         COMPLETE EXAMPLE: Navigating Deep into Folders                   │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   USER JOURNEY: Browsing my-photos bucket in S3 Console                 │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   CLICK 1: Open bucket "my-photos"                                      │
+│   ────────────────────────────────                                      │
+│   API: LIST prefix="" delimiter="/"                                     │
+│   Query: Seek("") → Scan all → Group by first "/"                      │
+│   Result: [📁 family/, 📁 vacation/, 📄 profile.jpg]                    │
+│   Rows read: 8 (one per object)                                         │
+│   Time: 2ms                                                              │
+│                                                                          │
+│   CLICK 2: Open folder "vacation/"                                      │
+│   ─────────────────────────────────                                     │
+│   API: LIST prefix="vacation/" delimiter="/"                            │
+│   Query: Seek("vacation/") → Scan vacation/* → Group by "/"            │
+│   Result: [📁 day1/, 📁 day2/, 📄 beach.jpg, 📄 hotel.jpg]             │
+│   Rows read: 5 (skipped day1/* and day2/* internals)                    │
+│   Time: 1.5ms                                                            │
+│                                                                          │
+│   CLICK 3: Open folder "vacation/day1/"                                 │
+│   ──────────────────────────────────────                                │
+│   API: LIST prefix="vacation/day1/" delimiter="/"                       │
+│   Query: Seek("vacation/day1/") → Scan → Return files                  │
+│   Result: [📄 breakfast.jpg, 📄 lunch.jpg]                              │
+│   Rows read: 2                                                           │
+│   Time: 1ms                                                              │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   VISUAL: What the index looks like during navigation                   │
+│                                                                          │
+│   Sorted Listing Index:                                                  │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ family/birthday.jpg              ─┐                            │    │
+│   │ family/wedding/ceremony.jpg       │ CLICK 1: Scan all         │    │
+│   │ profile.jpg                       │ (prefix="")               │    │
+│   │ vacation/beach.jpg               ─┼─┐                          │    │
+│   │ vacation/day1/breakfast.jpg       │ │ CLICK 2: Seek here      │    │
+│   │ vacation/day1/lunch.jpg           │ │ (prefix="vacation/")    │    │
+│   │ vacation/day2/dinner.jpg          │ │                          │    │
+│   │ vacation/hotel.jpg               ─┘ │                          │    │
+│   │                                     │                          │    │
+│   │ vacation/day1/breakfast.jpg      ───┼─┐ CLICK 3: Seek here    │    │
+│   │ vacation/day1/lunch.jpg          ───┘ │ (prefix="vacation/day1/")│  │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   Each click = O(log n) seek + O(results) scan                          │
+│   NOT O(n) full bucket scan!                                             │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Worked Example: Dual Index in Action
+
+Let's trace a complete write + read + list flow for one object:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│           WORKED EXAMPLE: DUAL INDEX WRITE FLOW                          │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   ACTION: PUT "my-photos/vacation/beach.jpg" (2.5 MB image)             │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   STEP 1: Calculate partition keys for BOTH indexes                     │
+│   ─────────────────────────────────────────────────                     │
+│                                                                          │
+│   PRIMARY INDEX (for GET/PUT/DELETE):                                   │
+│   • full_key = "my-photos/vacation/beach.jpg"                           │
+│   • partition = hash(full_key) % 10000 = 1,236                          │
+│   • shard = Shard 12                                                    │
+│                                                                          │
+│   LISTING INDEX (for LIST operations):                                  │
+│   • bucket = "my-photos"                                                │
+│   • key_prefix[:2] = "va"                                               │
+│   • partition = hash("my-photos" + "va") % 256 = 42                     │
+│   • shard = Listing Shard 42                                            │
+│                                                                          │
+│                                                                          │
+│   STEP 2: Write to PRIMARY INDEX                                        │
+│   ──────────────────────────────                                        │
+│                                                                          │
+│   Shard 12 stores full metadata:                                        │
+│   ┌──────────────────────────────────────────────────────────────────┐  │
+│   │ KEY: "my-photos/vacation/beach.jpg#v1"                           │  │
+│   │                                                                  │  │
+│   │ VALUE (1 KB):                                                    │  │
+│   │ {                                                                │  │
+│   │   "bucket": "my-photos",                                         │  │
+│   │   "key": "vacation/beach.jpg",                                   │  │
+│   │   "version_id": "v1",                                            │  │
+│   │   "size": 2621440,                                               │  │
+│   │   "etag": "d41d8cd98f00b204e9800998ecf8427e",                    │  │
+│   │   "content_type": "image/jpeg",                                  │  │
+│   │   "created_at": 1706745600,                                      │  │
+│   │   "encoding": "RS_12_4",                                         │  │
+│   │   "fragments": [                                                 │  │
+│   │     {"node": "node-42", "path": "/data/frag_0"},                │  │
+│   │     {"node": "node-87", "path": "/data/frag_1"},                │  │
+│   │     ... 14 more fragments                                        │  │
+│   │   ],                                                             │  │
+│   │   "is_latest": true                                              │  │
+│   │ }                                                                │  │
+│   └──────────────────────────────────────────────────────────────────┘  │
+│                                                                          │
+│                                                                          │
+│   STEP 3: Write to LISTING INDEX                                        │
+│   ──────────────────────────────                                        │
+│                                                                          │
+│   Listing Shard 42 stores minimal entry:                                │
+│   ┌──────────────────────────────────────────────────────────────────┐  │
+│   │ PARTITION KEY: "my-photos#42"                                    │  │
+│   │ SORT KEY: "vacation/beach.jpg"                                   │  │
+│   │                                                                  │  │
+│   │ VALUE (100 bytes):                                               │  │
+│   │ {                                                                │  │
+│   │   "key": "vacation/beach.jpg",                                   │  │
+│   │   "size": 2621440,                                               │  │
+│   │   "etag": "d41d8cd98f00b204e9800998ecf8427e",                    │  │
+│   │   "last_modified": 1706745600,                                   │  │
+│   │   "is_latest": true                                              │  │
+│   │ }                                                                │  │
+│   └──────────────────────────────────────────────────────────────────┘  │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   BOTH writes happen in a SINGLE TRANSACTION (2-phase commit)          │
+│   If either fails → rollback both → strong consistency                 │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│           WORKED EXAMPLE: READ (GET) FLOW                                │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   REQUEST: GET "my-photos/vacation/beach.jpg"                           │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   STEP 1: Check L1 Cache (In-Process LRU)                               │
+│   ───────────────────────────────────────                               │
+│   cache_key = "my-photos/vacation/beach.jpg#latest"                     │
+│   Result: MISS (first request)                                          │
+│                                                                          │
+│   STEP 2: Check L2 Cache (Redis Cluster)                                │
+│   ──────────────────────────────────────                                │
+│   redis.get("my-photos/vacation/beach.jpg#latest")                      │
+│   Result: MISS                                                          │
+│                                                                          │
+│   STEP 3: Query Primary Index                                           │
+│   ─────────────────────────────                                         │
+│   • partition = hash("my-photos/vacation/beach.jpg") % 10000 = 1,236    │
+│   • Route to Shard 12                                                   │
+│   • Query: GET "my-photos/vacation/beach.jpg#*" WHERE is_latest=true   │
+│   • Result: Full metadata (1 KB)                                        │
+│                                                                          │
+│   STEP 4: Populate Caches                                               │
+│   ───────────────────────                                               │
+│   • Redis.set(key, metadata, TTL=300s)                                  │
+│   • LocalCache.set(key, metadata)                                       │
+│                                                                          │
+│   STEP 5: Return to Client                                              │
+│   ────────────────────────                                              │
+│   Return metadata → API server uses fragment locations to fetch data   │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   LATENCY BREAKDOWN:                                                     │
+│   ══════════════════                                                     │
+│   • L1 hit: 0.1 ms                                                      │
+│   • L2 hit: 1 ms                                                        │
+│   • Primary store: 3-5 ms                                               │
+│                                                                          │
+│   NEXT REQUEST (within 5 minutes):                                      │
+│   • L1 hit → 0.1 ms response!                                           │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│           WORKED EXAMPLE: LIST FLOW                                      │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   REQUEST: LIST bucket="my-photos" prefix="vacation/" max_keys=3        │
+│                                                                          │
+│   Bucket "my-photos" contains these objects:                            │
+│   • vacation/beach.jpg     (Listing Shard 42, sort: "vacation/beach")  │
+│   • vacation/hotel.jpg     (Listing Shard 42, sort: "vacation/hotel")  │
+│   • vacation/sunset.jpg    (Listing Shard 42, sort: "vacation/sunset") │
+│   • family/birthday.jpg    (Listing Shard 18, sort: "family/birthday") │
+│   • family/dinner.jpg      (Listing Shard 18, sort: "family/dinner")   │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   STEP 1: Calculate which listing partitions to query                   │
+│   ────────────────────────────────────────────────────                  │
+│   prefix = "vacation/"                                                   │
+│   prefix[:2] = "va"                                                      │
+│   listing_partition = hash("my-photos" + "va") = 42                      │
+│                                                                          │
+│   Only need to query Listing Shard 42! (not all shards)                 │
+│                                                                          │
+│   STEP 2: Query Listing Index                                           │
+│   ───────────────────────────                                           │
+│   Query Shard 42:                                                        │
+│   SCAN partition_key="my-photos#42"                                     │
+│        WHERE sort_key STARTS WITH "vacation/"                           │
+│        ORDER BY sort_key ASC                                            │
+│        LIMIT 3                                                           │
+│                                                                          │
+│   STEP 3: Results from Shard 42 (already sorted!)                       │
+│   ───────────────────────────────────────────────                       │
+│   ┌──────────────────────────────────────────────────────────────────┐  │
+│   │ 1. { key: "vacation/beach.jpg",  size: 2621440, etag: "d41..." } │  │
+│   │ 2. { key: "vacation/hotel.jpg",  size: 1843200, etag: "f82..." } │  │
+│   │ 3. { key: "vacation/sunset.jpg", size: 3145728, etag: "a73..." } │  │
+│   └──────────────────────────────────────────────────────────────────┘  │
+│                                                                          │
+│   STEP 4: Check if more results exist                                   │
+│   ───────────────────────────────────                                   │
+│   Shard 42 has more objects matching prefix? YES (maybe)               │
+│   → Generate continuation token                                         │
+│                                                                          │
+│   STEP 5: Return Response                                               │
+│   ───────────────────────                                               │
+│   {                                                                      │
+│     "objects": [                                                         │
+│       {"key": "vacation/beach.jpg",  "size": 2621440, ...},            │
+│       {"key": "vacation/hotel.jpg",  "size": 1843200, ...},            │
+│       {"key": "vacation/sunset.jpg", "size": 3145728, ...}             │
+│     ],                                                                   │
+│     "is_truncated": true,                                                │
+│     "next_continuation_token": "eyJsYXN0X2tleSI6InZhY2F0aW9uL3..."      │
+│   }                                                                      │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   WHY THIS IS FAST:                                                      │
+│   ═════════════════                                                      │
+│   • Only queried 1 shard (not 100!)                                     │
+│   • Data already sorted by key → no post-sort needed                    │
+│   • Sequential disk read (LSM-tree optimized for scans)                 │
+│   • Latency: 10-20ms even for millions of objects in bucket            │
+│                                                                          │
+│   COMPARE TO PRIMARY INDEX:                                              │
+│   ═════════════════════════                                              │
+│   If we used primary index for LIST:                                     │
+│   • beach.jpg on Shard 12                                               │
+│   • hotel.jpg on Shard 45                                               │
+│   • sunset.jpg on Shard 67                                              │
+│   → Would need to query ALL 100 shards, merge-sort results!            │
+│   → 100x slower!                                                        │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Worked Example: Continuation Token Deep Dive
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│           WORKED EXAMPLE: PAGINATION WITH CONTINUATION TOKENS            │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   SCENARIO: Bucket has 10,000 objects, client requests max_keys=1000   │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   PAGE 1 REQUEST:                                                        │
+│   ────────────────                                                       │
+│   LIST bucket="logs" prefix="2024/01/" max_keys=1000                    │
+│                                                                          │
+│   Server generates continuation token:                                   │
+│   {                                                                      │
+│     "bucket": "logs",                                                   │
+│     "last_key": "2024/01/15/server-042.log",  ← Last returned key      │
+│     "last_version": "v1",                                               │
+│     "partitions_remaining": [42, 43, 44],      ← Still have data       │
+│     "timestamp": 1706745600                     ← For expiration        │
+│   }                                                                      │
+│   Base64 encoded: "eyJidWNrZXQiOiJsb2dzIiwibGFzdF9rZXkiOiIy..."        │
+│                                                                          │
+│   Response:                                                              │
+│   {                                                                      │
+│     "objects": [...1000 objects...],                                    │
+│     "is_truncated": true,                                                │
+│     "next_continuation_token": "eyJidWNrZXQiOiJsb2dzIi..."              │
+│   }                                                                      │
+│                                                                          │
+│                                                                          │
+│   PAGE 2 REQUEST:                                                        │
+│   ────────────────                                                       │
+│   LIST bucket="logs"                                                    │
+│        prefix="2024/01/"                                                │
+│        max_keys=1000                                                    │
+│        continuation_token="eyJidWNrZXQiOiJsb2dzIi..."                   │
+│                                                                          │
+│   Server decodes token:                                                  │
+│   • Resume from key AFTER "2024/01/15/server-042.log"                  │
+│   • Only query partitions [42, 43, 44] (not all)                        │
+│   • Check timestamp (reject if > 24 hours old)                          │
+│                                                                          │
+│   Query:                                                                 │
+│   SCAN partition_key="logs#42"                                          │
+│        WHERE sort_key > "2024/01/15/server-042.log"                     │
+│        AND sort_key STARTS WITH "2024/01/"                              │
+│        LIMIT 1000                                                        │
+│                                                                          │
+│                                                                          │
+│   VISUAL: How pagination walks through sorted data                      │
+│   ═════════════════════════════════════════════════                     │
+│                                                                          │
+│   Listing Shard 42 (sorted by key):                                     │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ 2024/01/01/server-001.log                                      │    │
+│   │ 2024/01/01/server-002.log                                      │    │
+│   │ ...                                                            │    │
+│   │ 2024/01/15/server-041.log                                      │    │
+│   │ 2024/01/15/server-042.log  ◄── PAGE 1 ended here               │    │
+│   ├────────────────────────────────────────────────────────────────┤    │
+│   │ 2024/01/15/server-043.log  ◄── PAGE 2 starts here              │    │
+│   │ 2024/01/15/server-044.log                                      │    │
+│   │ ...                                                            │    │
+│   │ 2024/01/31/server-999.log                                      │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   Benefits of this approach:                                             │
+│   • Stateless server (token contains all state)                         │
+│   • Consistent pagination (won't skip/duplicate if data changes)        │
+│   • Efficient (resume exactly where we left off)                        │
+│   • Secure (token is opaque, server validates it)                       │
 │                                                                          │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -798,6 +2036,153 @@ Where: n = objects in partition, k = returned results, p = partitions queried
 | **LIST performance** | O(n) scan | O(log n + k) | Huge |
 | **Consistency** | Eventual (replicas) | Strong | Guaranteed |
 
+### Complete Journey: Uploading "vacation/beach.jpg" End-to-End
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│           COMPLETE METADATA JOURNEY: PUT → GET → LIST                    │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   USER ACTION: Upload "vacation/beach.jpg" (2.5 MB) to "my-photos"      │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   PHASE 1: DATA STORAGE (handled by Data Plane)                         │
+│   ─────────────────────────────────────────────                         │
+│   • Image split into 12 data chunks (214 KB each)                       │
+│   • RS(12,4) encoding → 16 fragments                                    │
+│   • Fragments distributed to 16 storage nodes                           │
+│   • Returns: fragment_locations = [{node: "n42", path: "..."}, ...]    │
+│                                                                          │
+│                                                                          │
+│   PHASE 2: METADATA STORAGE (this deep dive)                            │
+│   ──────────────────────────────────────────                            │
+│                                                                          │
+│   Step 2.1: Generate Version ID                                         │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ version_id = "v_" + UUID() = "v_a1b2c3d4-e5f6-7890-..."        │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   Step 2.2: Calculate Partitions                                        │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ PRIMARY INDEX:                                                  │    │
+│   │ • full_key = "my-photos/vacation/beach.jpg"                    │    │
+│   │ • partition = SHA256(full_key) % 10000 = 1,236                 │    │
+│   │ • shard = Shard 12                                              │    │
+│   │                                                                 │    │
+│   │ LISTING INDEX:                                                  │    │
+│   │ • bucket = "my-photos", prefix[:2] = "va"                      │    │
+│   │ • partition = hash("my-photos" + "va") % 256 = 42              │    │
+│   │ • shard = Listing Shard 42                                      │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   Step 2.3: Prepare Metadata Records                                    │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ PRIMARY RECORD (1 KB):                                          │    │
+│   │ {                                                               │    │
+│   │   key: "my-photos/vacation/beach.jpg#v_a1b2c3d4...",           │    │
+│   │   bucket: "my-photos",                                          │    │
+│   │   object_key: "vacation/beach.jpg",                             │    │
+│   │   version_id: "v_a1b2c3d4-e5f6-7890-...",                      │    │
+│   │   size: 2621440,                                                │    │
+│   │   etag: "d41d8cd98f00b204e9800998ecf8427e",                    │    │
+│   │   content_type: "image/jpeg",                                   │    │
+│   │   encoding: "RS_12_4",                                          │    │
+│   │   fragments: [                                                  │    │
+│   │     {node: "node-42", rack: "A", path: "/data/obj/f0"},        │    │
+│   │     {node: "node-87", rack: "B", path: "/data/obj/f1"},        │    │
+│   │     ... 14 more                                                 │    │
+│   │   ],                                                            │    │
+│   │   created_at: 1706745600,                                       │    │
+│   │   is_latest: true                                               │    │
+│   │ }                                                               │    │
+│   │                                                                 │    │
+│   │ LISTING RECORD (100 bytes):                                     │    │
+│   │ {                                                               │    │
+│   │   partition_key: "my-photos#42",                                │    │
+│   │   sort_key: "vacation/beach.jpg",                               │    │
+│   │   size: 2621440,                                                │    │
+│   │   etag: "d41d8cd98f00b204e9800998ecf8427e",                    │    │
+│   │   last_modified: 1706745600,                                    │    │
+│   │   is_latest: true                                               │    │
+│   │ }                                                               │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   Step 2.4: Atomic Transaction Write                                    │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │                                                                 │    │
+│   │   BEGIN TRANSACTION                                             │    │
+│   │   │                                                             │    │
+│   │   ├──► Shard 12: Write primary record                          │    │
+│   │   │    └── Raft consensus: Leader + 2 followers agree          │    │
+│   │   │                                                             │    │
+│   │   ├──► Listing Shard 42: Write listing record                   │    │
+│   │   │    └── Raft consensus: Leader + 2 followers agree          │    │
+│   │   │                                                             │    │
+│   │   └──► COMMIT (both shards confirm)                            │    │
+│   │                                                                 │    │
+│   │   If ANY fails → ROLLBACK both → Client gets error             │    │
+│   │                                                                 │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   Step 2.5: Invalidate Caches                                           │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ Redis.delete("my-photos/vacation/beach.jpg#latest")            │    │
+│   │ (Old cached version now stale)                                  │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   PUT COMPLETE! Total metadata write time: ~10ms                        │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   PHASE 3: GET REQUEST (1 hour later)                                   │
+│   ─────────────────────────────────────                                 │
+│                                                                          │
+│   User requests: GET "my-photos/vacation/beach.jpg"                     │
+│                                                                          │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ 1. L1 Cache (local LRU)     → MISS                             │    │
+│   │ 2. L2 Cache (Redis)         → MISS (TTL expired)              │    │
+│   │ 3. Primary Store (Shard 12) → HIT! Return metadata             │    │
+│   │ 4. Populate L1 + L2 caches                                     │    │
+│   │ 5. Use fragment_locations to fetch actual image data           │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   GET COMPLETE! Total time: 5ms (next request: 0.1ms from L1)          │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   PHASE 4: LIST REQUEST                                                 │
+│   ─────────────────────                                                 │
+│                                                                          │
+│   User requests: LIST bucket="my-photos" prefix="vacation/"            │
+│                                                                          │
+│   ┌────────────────────────────────────────────────────────────────┐    │
+│   │ 1. Calculate listing partition: hash("my-photos"+"va") = 42    │    │
+│   │ 2. Query ONLY Listing Shard 42 (not all shards!)               │    │
+│   │ 3. SCAN where sort_key STARTS WITH "vacation/"                 │    │
+│   │ 4. Results already sorted! Return directly.                    │    │
+│   └────────────────────────────────────────────────────────────────┘    │
+│                                                                          │
+│   LIST COMPLETE! Total time: 15ms for any number of objects            │
+│                                                                          │
+│   ════════════════════════════════════════════════════════════════════  │
+│                                                                          │
+│   SUMMARY: Why This Architecture Works                                   │
+│   ═══════════════════════════════════                                   │
+│                                                                          │
+│   │ Operation │ Shards Queried │ Time    │ Key Optimization     │       │
+│   │───────────────────────────────────────────────────────────────│       │
+│   │ PUT       │ 2 (atomic)     │ 10ms    │ Parallel Raft writes │       │
+│   │ GET       │ 1              │ 0.1-5ms │ Multi-tier caching   │       │
+│   │ LIST      │ 1              │ 15ms    │ Prefix-partitioned   │       │
+│   │ DELETE    │ 2 (atomic)     │ 8ms     │ Soft delete first    │       │
+│                                                                          │
+│   This scales to 100 TRILLION objects!                                  │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
 ---
 
 ## 🔜 What's Next
@@ -810,6 +2195,7 @@ The next deep dive covers **Large Object Handling**:
 - Resumable uploads
 
 *[← Previous: Durability & Replication](./04b-deep-dive-durability.md) | [Next: Large Object Handling →](./04d-deep-dive-large-objects.md)*
+
 
 
 

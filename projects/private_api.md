@@ -45,7 +45,7 @@ We reverse-engineered AWS Marketplace's internal APIs (used by their web console
 
 | Category | Current State | Gap |
 |----------|--------------|-----|
-| **Reliability** | Single retry mechanism | No circuit breaker, no fallback |
+| **Reliability** | Single retry mechanism | No fallback strategy, basic retry |
 | **Idempotency** | No idempotency keys | Duplicate offers possible |
 | **Observability** | Basic structlog | Missing distributed tracing, metrics |
 | **Scalability** | Single-threaded per seller | No horizontal scaling strategy |
@@ -119,7 +119,7 @@ flowchart TB
 
     subgraph "Observability"
         Tracer[Datadog APM]
-        Metrics[Prometheus]
+        Metrics[Datadog Metrics]
         Alerts[PagerDuty]
     end
 
@@ -294,7 +294,6 @@ flowchart TB
         APIClient[AWSMarketplacePrivateAPIClient]
         
         subgraph "Resilience"
-            CircuitBreaker[Circuit Breaker]
             RateLimiter[Rate Limiter<br/>4/s per seller]
             RetryPolicy[Retry Policy<br/>Exponential Backoff]
         end
@@ -346,7 +345,7 @@ flowchart TB
     Cache -->|Hit| AuthClient
     
     AuthClient --> APIClient
-    APIClient --> CircuitBreaker --> RateLimiter --> RetryPolicy
+    APIClient --> RateLimiter --> RetryPolicy
     
     RetryPolicy --> HeaderGen --> CSRFToken
     CSRFToken --> ChangeSetBuilder
@@ -399,7 +398,6 @@ flowchart TB
 | Concern | Current Implementation | Production Enhancement |
 |---------|----------------------|----------------------|
 | **Retry Strategy** | Fixed delay, 3 retries | Exponential backoff with jitter, error-specific policies |
-| **Circuit Breaker** | None | Trip after 5 failures, half-open after 60s |
 | **Timeout Handling** | Request-level only | End-to-end timeout with graceful degradation |
 | **Idempotency** | None | Client token in changeset, deduplication layer |
 
@@ -427,7 +425,6 @@ flowchart TB
 | `aws.private_api.request.throttled` | Counter | > 10 in 5 min |
 | `aws.private_api.request.latency` | Histogram | P99 > 10s |
 | `aws.private_api.auth.refresh` | Counter | > 2 per hour per seller |
-| `aws.private_api.circuit.open` | Gauge | > 0 for > 5 min |
 | `aws.private_api.session_pool.size` | Gauge | < 2 |
 | `aws.private_api.changeset.poll_count` | Histogram | P99 > 50 polls |
 
@@ -558,7 +555,7 @@ class OutboxPublisher:
 
 2. **Scalability**: "We maintain a pool of pre-warmed sessions per seller. When traffic spikes, we scale horizontally using Kubernetes HPA based on queue depth. Rate limiting is adaptive - we back off when AWS starts returning 429s."
 
-3. **Reliability**: "Circuit breaker prevents cascade failures. When AWS has issues, we fail fast locally instead of timing out 10,000 requests. Idempotency keys ensure we never create duplicate offers even if our system crashes mid-request."
+3. **Reliability**: "Exponential backoff with jitter prevents thundering herd. Idempotency keys ensure we never create duplicate offers even if our system crashes mid-request. Error classification means we only retry transient failures."
 
 4. **Availability**: "Sessions are pre-warmed 15 minutes before expiry, so there's never cold-start latency. If Private API is down, we gracefully degrade to Public API for supported operations."
 
@@ -857,7 +854,7 @@ def test_response_parsing():
 **Chaos Testing (Future):**
 - Inject random auth failures
 - Simulate rate limiting responses
-- Test circuit breaker activation"
+- Test retry policy behavior under sustained failures"
 
 ---
 
@@ -910,10 +907,7 @@ def on_success(self, seller_id):
     )
 ```
 
-3. **Circuit Breaker:**
-If we get 5 throttle responses in 60 seconds, stop all requests for that seller for 5 minutes.
-
-4. **Queue Draining:**
+3. **Queue Draining:**
 When throttled, we should pause the queue rather than accumulating retries."
 
 ---
@@ -960,7 +954,7 @@ aws.private_offer.error_rate.{seller}
 - Error rate > 5% for 10 minutes → Page
 - Auth failures > 3 in 5 minutes → Page
 - Changeset polling > 20 minutes → Warning
-- Circuit breaker open → Alert
+- Error rate > 10% sustained for 5 min → Alert
 
 **Dashboard I'd Build:**
 Real-time view showing:
@@ -1698,11 +1692,11 @@ I'm not leaving because something is wrong - I'm pursuing an opportunity that ma
 
 ### Production Improvements to Mention
 1. Idempotency with client tokens
-2. Circuit breaker pattern
-3. Transactional outbox
-4. Event-driven architecture
-5. Saga pattern for complex flows
-6. Comprehensive observability
+2. Transactional outbox pattern
+3. Event-driven architecture
+4. Saga pattern for complex flows
+5. Comprehensive observability
+6. Per-seller rate limiting with token bucket
 
 ### Key Behavioral Themes
 - **Calculated risk-taking** with mitigation strategies

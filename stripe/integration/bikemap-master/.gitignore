@@ -1,4 +1,3 @@
-.DS_Store
 .vscode/
 
 # Vim
@@ -24,5 +23,3 @@ tags
 
 /cpp/build
 /cpp/.clangd
-
-/.metals/

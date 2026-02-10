@@ -1,0 +1,12 @@
+file_path,team
+src/api.py,API
+src/api_v2.py,API
+src/utils.py,Platform
+src/payments.py,Payments
+src/billing.py,Billing
+src/auth.py,Security
+tests/test_api.py,API
+tests/test_utils.py,Platform
+tests/test_payments.py,Payments
+docs/readme.md,Documentation
+

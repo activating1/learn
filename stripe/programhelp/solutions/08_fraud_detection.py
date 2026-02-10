@@ -766,9 +766,7 @@ class FraudStrategy:
         pass
 
 
-class TenMinWindowFraudStrategy(FraudStrategy):
-
-    def _check_if_multiple_transactions_from_different_ip(self, window):
+class TenMinWindowFraudStrategy(FraudStrategy):    def _check_if_multiple_transactions_from_different_ip(self, window):
         ip_to_trx = defaultdict(list)
         for item in window:
             ip_to_trx[item.ip].append(item)
@@ -806,8 +804,6 @@ class TenMinWindowFraudStrategy(FraudStrategy):
                     fraud_transactions.append(FraudTransaction(txn=latest_transaction, reason="Multiple Transaction from different IP"))
                 i+=1
         return fraud_transactions
-
-
 class OneHourWindowStrategy(FraudStrategy):
     def _check_if_total_amount_greater_than_5000(self, window):
         amount = sum([item.amount for item in window])
@@ -890,4 +886,3 @@ print(detector.find_all_fraud_transactions(
     ]
 )
 )
-

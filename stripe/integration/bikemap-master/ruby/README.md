@@ -1,14 +1,14 @@
 # Ruby
 
 * Use the built-in [JSON] module to manipulate JSON.
-* See [demo.rb](./demo.rb) for an implementation of the JSON handling
+* See [nato.rb](./nato.rb) for an implementation of the JSON handling
   described in the [JSON Primer].
 * Use [excon] or [httprb] for HTTP.
 
 To run this code:
 
 ```bash
-./demo.rb
+./nato.rb
 ```
 
 [JSON]: https://ruby-doc.org/stdlib-2.6.1/libdoc/json/rdoc/JSON.html

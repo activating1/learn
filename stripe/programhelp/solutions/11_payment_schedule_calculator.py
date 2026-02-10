@@ -711,9 +711,7 @@ if __name__ == "__main__":
 #     def parse(self, _transaction, cycle):
 #         transaction = Transaction(day=_transaction.split(" ")[-1], weekday=_transaction.split(" ")[0])
 #         cycle =
-#
-
-"""
+#"""
 Parse input
 get date
 if T+N

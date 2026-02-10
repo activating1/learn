@@ -1,23 +1,23 @@
-# AWS Private API Integration - Hiring Manager Interview Prep
-
-## Table of Contents
-1. [Project Overview & Problem Statement](#project-overview--problem-statement)
-2. [Production-Grade Architecture Proposal](#production-grade-architecture-proposal)
-   - [Part 1: High-Level Architecture - Main Flow](#part-1-high-level-architecture---main-flow)
-   - [Part 2: The Four Executor Strategies](#part-2-the-four-executor-strategies)
-   - [Part 3: Private API Strategy - Deep Dive](#part-3-private-api-strategy---deep-dive)
-     - [Security Design](#-security-design)
-     - [Scalability Design](#-scalability-design)
-     - [Reliability Design](#-reliability-design)
-     - [Availability Design](#-availability-design)
-     - [Observability Design](#-observability-design)
-     - [Transactional Outbox Pattern](#-transactional-outbox-pattern-consistency-guarantee)
-3. [Technical Architecture Questions & Answers](#technical-architecture-questions--answers)
-4. [Behavioral Interview Questions & Answers](#behavioral-interview-questions--answers)
-5. [Additional Hiring Manager Questions (Rippling-Style + Popular)](#additional-hiring-manager-questions-rippling-style--popular)
-6. [Career Aspiration Questions](#career-aspiration-questions)
+# AWS Private API Project - Technical Deep Dive
 
 ---
+
+## Executive Summary
+
+| Aspect | Details |
+|--------|---------|
+| **Role** | Tech Lead |
+| **Company** | Clazar (AWS Marketplace SaaS Platform) |
+| **Problem** | AWS had no public API for Private Offer automation |
+| **Solution** | Reverse-engineered AWS Console's internal APIs using Federation URL + Playwright |
+| **Scale** | 50+ private offers processed daily |
+| **Customers** | 100+ total customers including 20+ enterprise accounts |
+| **Speed** | 15 min → 5 min (3x improvement including async processing) |
+| **Business Impact** | 18 months first-to-market, became framework for all cloud integrations |
+
+---
+
+
 
 ## Project Overview & Problem Statement
 
@@ -26,16 +26,349 @@ AWS Marketplace did not provide public APIs for Private Offer creation, update, 
 
 ### Business Impact
 - **Revenue Blocker**: Without Private Offer automation, customers had to manually create offers in AWS Console
-- **Time-to-Value**: Manual process could take 15-30 minutes per offer; automated solution reduces to seconds
-- **Scale**: Customers managing 100+ private offers monthly needed automation
-- **Competitive Advantage**: First-mover advantage in private offer automation
+- **Time-to-Value**: Manual process took 15+ minutes per offer; automated solution reduced to ~5 minutes (including async processing)
+- **Scale**: Customers managing 50+ private offers daily needed automation
+- **Competitive Advantage**: 18 months first-mover advantage before AWS released public APIs
+- **Framework Reuse**: Architecture became foundation for Azure and GCP integrations
 
 ### Solution Approach
-We reverse-engineered AWS Marketplace's internal APIs (used by their web console) and built a reliable integration layer that:
-1. Authenticates using browser session simulation (Playwright)
+I reverse-engineered AWS Marketplace's internal APIs (used by their web console) and built a reliable integration layer that:
+1. Authenticates using browser session simulation (Playwright + Federation URLs)
 2. Captures authentication tokens and CSRF headers
 3. Makes API calls mimicking the console's behavior
 4. Handles asynchronous ChangeSets with polling mechanisms
+5. Ensures consistency with Transactional Outbox and Idempotency patterns
+
+---
+
+## System Architecture: Layer by Layer
+
+Before diving into the full architecture, let me explain each layer separately. This makes it easier to understand how the pieces fit together.
+
+### Layer Overview: The 4-Layer Mental Model
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                        PRIVATE API SYSTEM - 4 LAYERS                     │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   ┌─────────────────┐                                                   │
+│   │  1. API LAYER   │  ← Request comes in                               │
+│   │  (Entry Point)  │  ← Validation, Idempotency check                  │
+│   └────────┬────────┘                                                   │
+│            │                                                             │
+│            ▼                                                             │
+│   ┌─────────────────┐                                                   │
+│   │  2. DOMAIN      │  ← Business logic, State machine                  │
+│   │     LAYER       │  ← Transactional Outbox (crash recovery)          │
+│   └────────┬────────┘                                                   │
+│            │                                                             │
+│            ▼                                                             │
+│   ┌─────────────────┐                                                   │
+│   │ 3. ORCHESTRATION│  ← Job queue (Celery)                             │
+│   │     LAYER       │  ← Strategy Pattern (select executor)             │
+│   └────────┬────────┘                                                   │
+│            │                                                             │
+│            ▼                                                             │
+│   ┌─────────────────┐                                                   │
+│   │  4. EXECUTION   │  ← Connection (get credentials)                   │
+│   │     LAYER       │  ← Adapter (call AWS APIs)                        │
+│   └─────────────────┘                                                   │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Key Insight**: Each layer has a single responsibility, and layers only communicate through well-defined interfaces. This made it possible to add Azure and GCP integrations without touching domain logic.
+
+---
+
+### Layer 1: Domain Layer (Idempotency + Transactional Outbox)
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                           DOMAIN LAYER                                   │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   ┌──────────────────────────────────────────────────────────────────┐  │
+│   │                     IDEMPOTENCY SERVICE                           │  │
+│   │                                                                    │  │
+│   │  Client sends: X-Idempotency-Key: <UUID> in request header        │  │
+│   │                                                                    │  │
+│   │  ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐   │  │
+│   │  │   Request   │───▶│  Extract    │───▶│ Check Redis Cache   │   │  │
+│   │  │   Comes In  │    │  Idempotency│    │ Key: idempotency_key│   │  │
+│   │  │             │    │  Key Header │    │ TTL: 24 hours       │   │  │
+│   │  └─────────────┘    └─────────────┘    └──────────┬──────────┘   │  │
+│   │                                                    │              │  │
+│   │                              ┌─────────────────────┴───────────┐ │  │
+│   │                              ▼                                 ▼ │  │
+│   │                      ┌─────────────┐                 ┌──────────┐│  │
+│   │                      │ Cache HIT   │                 │Cache MISS││  │
+│   │                      │ Return      │                 │ Store key││  │
+│   │                      │ existing ID │                 │ Continue ││  │
+│   │                      └─────────────┘                 └──────────┘│  │
+│   └──────────────────────────────────────────────────────────────────┘  │
+│                                                                          │
+│   ┌──────────────────────────────────────────────────────────────────┐  │
+│   │                   TRANSACTIONAL OUTBOX                            │  │
+│   │                                                                    │  │
+│   │   Problem: What if app crashes between DB save and queue publish? │  │
+│   │                                                                    │  │
+│   │   ┌─────────────────────────────────────────────────────────────┐ │  │
+│   │   │              SINGLE DATABASE TRANSACTION                     │ │  │
+│   │   │  ┌───────────────────┐    ┌───────────────────────────┐    │ │  │
+│   │   │  │ 1. Save Offer     │    │ 2. Save OutboxEvent       │    │ │  │
+│   │   │  │    to DB          │    │    (same transaction)     │    │ │  │
+│   │   │  └───────────────────┘    └───────────────────────────┘    │ │  │
+│   │   └─────────────────────────────────────────────────────────────┘ │  │
+│   │                                                                    │  │
+│   │   ┌─────────────────────────────────────────────────────────────┐ │  │
+│   │   │              OUTBOX PUBLISHER (separate process)             │ │  │
+│   │   │  • Polls OutboxEvent table                                   │ │  │
+│   │   │  • Publishes to Celery queue                                 │ │  │
+│   │   │  • Marks event as published                                  │ │  │
+│   │   │  • If crash → picks up on restart (guaranteed delivery)      │ │  │
+│   │   └─────────────────────────────────────────────────────────────┘ │  │
+│   └──────────────────────────────────────────────────────────────────┘  │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Why Transactional Outbox?** We had a dual-write problem: saving to DB then publishing to Celery. If we crashed between those operations, jobs were lost. The outbox pattern solves this by saving both in one transaction.
+
+---
+
+### Layer 2: Orchestration Layer (Strategy Pattern)
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                        ORCHESTRATION LAYER                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   ┌───────────────────────────────────────────────────────────────────┐ │
+│   │                         CELERY JOB QUEUE                           │ │
+│   │                                                                     │ │
+│   │  OutboxEvent ───▶ Redis Broker ───▶ Worker Pool                    │ │
+│   │                                      │                              │ │
+│   │                                      ▼                              │ │
+│   │                              ┌──────────────┐                       │ │
+│   │                              │  Job Engine  │                       │ │
+│   │                              └──────┬───────┘                       │ │
+│   └─────────────────────────────────────┼───────────────────────────────┘ │
+│                                         │                                │
+│   ┌─────────────────────────────────────┼───────────────────────────────┐ │
+│   │                    STRATEGY PATTERN │(Executor Selection)           │ │
+│   │                                     ▼                                │ │
+│   │                           ┌─────────────────┐                        │ │
+│   │                           │  JobConfig      │                        │ │
+│   │                           │  Registry       │                        │ │
+│   │                           └────────┬────────┘                        │ │
+│   │                                    │                                 │ │
+│   │          ┌────────────────┬────────┼────────┬────────────────┐       │ │
+│   │          ▼                ▼        ▼        ▼                ▼       │ │
+│   │   ┌──────────┐    ┌──────────┐  ┌──────────┐  ┌──────────┐          │ │
+│   │   │ UIPath   │    │Playwright│  │Private   │  │ Public   │          │ │
+│   │   │ Executor │    │ Executor │  │API v2    │  │ API      │          │ │
+│   │   │          │    │          │  │Executor  │  │ Executor │          │ │
+│   │   │ (Backup) │    │ (Auth)   │  │(Primary) │  │ (When    │          │ │
+│   │   │          │    │          │  │          │  │available)│          │ │
+│   │   └──────────┘    └──────────┘  └──────────┘  └──────────┘          │ │
+│   │                                                                      │ │
+│   └──────────────────────────────────────────────────────────────────────┘ │
+│                                                                          │
+│   Why Strategy Pattern?                                                  │
+│   • Swap executors without changing domain logic                         │
+│   • Easy fallback: just change ExecutorType in config                    │
+│   • New integrations (Azure, GCP) = new executor, same interface         │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Why Strategy Pattern?** When AWS changed their APIs, I switched from Private API to UIPath fallback by changing a config flag - no code changes. This pattern also meant Azure and GCP integrations just needed new executors implementing the same interface.
+
+---
+
+### Layer 3: Execution Layer (Connection + Adapter)
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                          EXECUTION LAYER                                 │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│   ┌───────────────────────────────────────────────────────────────────┐ │
+│   │                      CONNECTION LAYER                              │ │
+│   │              (How we get authenticated session)                    │ │
+│   │                                                                     │ │
+│   │   ┌───────────┐    ┌───────────────┐    ┌──────────────────────┐  │ │
+│   │   │ Customer  │───▶│ AWS STS       │───▶│ Federation URL       │  │ │
+│   │   │ IAM Role  │    │ AssumeRole    │    │ (Console login link) │  │ │
+│   │   └───────────┘    └───────────────┘    └──────────┬───────────┘  │ │
+│   │                                                     │              │ │
+│   │                                                     ▼              │ │
+│   │                                         ┌──────────────────────┐  │ │
+│   │                                         │ Playwright Browser   │  │ │
+│   │                                         │ (Headless Chrome)    │  │ │
+│   │                                         └──────────┬───────────┘  │ │
+│   │                                                     │              │ │
+│   │                                                     ▼              │ │
+│   │                                         ┌──────────────────────┐  │ │
+│   │                                         │ Intercept XHR        │  │ │
+│   │                                         │ Intercept XHR &      │  │ │
+│   │                                         │ Capture ALL Headers  │  │ │
+│   │                                         │ (not cherry-picked)  │  │ │
+│   │                                         │                      │  │ │
+│   │                                         └──────────┬───────────┘  │ │
+│   │                                                     │              │ │
+│   │                                                     ▼              │ │
+│   │                                         ┌──────────────────────┐  │ │
+│   │                                         │ Cache in Redis       │  │ │
+│   │                                         │ (Encrypted via KMS)  │  │ │
+│   │                                         │ TTL: 59 minutes      │  │ │
+│   │                                         └──────────────────────┘  │ │
+│   └───────────────────────────────────────────────────────────────────┘ │
+│                                                                          │
+│   ┌───────────────────────────────────────────────────────────────────┐ │
+│   │                        ADAPTER LAYER                               │ │
+│   │               (How we call AWS private APIs)                       │ │
+│   │                                                                     │ │
+│   │   ┌──────────────┐    ┌──────────────┐    ┌──────────────────┐    │ │
+│   │   │ Get Headers  │───▶│ Build Request│───▶│ Rate Limiter     │    │ │
+│   │   │ from Cache   │    │ + CSRF Token │    │ (4 req/s/seller) │    │ │
+│   │   └──────────────┘    └──────────────┘    └────────┬─────────┘    │ │
+│   │                                                     │              │ │
+│   │                                                     ▼              │ │
+│   │                                           ┌──────────────────┐    │ │
+│   │                                           │ Call Private API │    │ │
+│   │                                           └────────┬─────────┘    │ │
+│   │                                                     │              │ │
+│   │              ┌──────────────────────────────────────┼────────────┐│ │
+│   │              ▼                                      ▼            ││ │
+│   │   ┌──────────────────┐                    ┌──────────────────┐  ││ │
+│   │   │ Sync Response    │                    │ Async ChangeSet  │  ││ │
+│   │   │ (Direct result)  │                    │ (Poll every 20s) │  ││ │
+│   │   └──────────────────┘                    └──────────────────┘  ││ │
+│   │                                                                  ││ │
+│   │   Retry Policy: Exponential backoff with jitter                  ││ │
+│   │   Error Classification: Retryable (429, 5xx) vs Terminal (400)   ││ │
+│   └───────────────────────────────────────────────────────────────────┘ │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Why separate Connection and Adapter?** Connection Layer only knows how to get credentials. Adapter Layer only knows how to use them. If AWS changes their auth mechanism, I only touch Connection Layer.
+
+---
+
+### Complete System: End-to-End Flow
+
+```
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                        END-TO-END FLOW: CREATE PRIVATE OFFER                     │
+├─────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                  │
+│  ┌─────────┐        ┌─────────────────────────────────────────────────────────┐ │
+│  │ Client  │───────▶│ 1. API LAYER                                            │ │
+│  │ Request │        │    ├─ Validate input                                    │ │
+│  │ + Key   │        │    ├─ Check Idempotency (X-Idempotency-Key → Redis)     │ │
+│  └─────────┘        │    └─ Return early if duplicate                         │ │
+│                     └──────────────────────────┬──────────────────────────────┘ │
+│                                                │                                 │
+│                                                ▼                                 │
+│                     ┌─────────────────────────────────────────────────────────┐ │
+│                     │ 2. DOMAIN LAYER                                          │ │
+│                     │    ├─ Create AWSPrivateOffer entity                     │ │
+│                     │    ├─ State: DRAFT → SUBMITTING                         │ │
+│                     │    └─ Transactional Outbox: Save offer + event (atomic) │ │
+│                     └──────────────────────────┬──────────────────────────────┘ │
+│                                                │                                 │
+│                     ┌──────────────────────────┴──────────────────────────────┐ │
+│                     │ OUTBOX PUBLISHER (Background Process)                    │ │
+│                     │    └─ Poll outbox → Publish to Celery → Mark published  │ │
+│                     └──────────────────────────┬──────────────────────────────┘ │
+│                                                │                                 │
+│                                                ▼                                 │
+│                     ┌─────────────────────────────────────────────────────────┐ │
+│                     │ 3. ORCHESTRATION LAYER                                   │ │
+│                     │    ├─ Celery Worker picks up job                        │ │
+│                     │    ├─ JobConfig → Resolve ExecutorType                  │ │
+│                     │    └─ Strategy Pattern → Select Private API Executor    │ │
+│                     └──────────────────────────┬──────────────────────────────┘ │
+│                                                │                                 │
+│                                                ▼                                 │
+│                     ┌─────────────────────────────────────────────────────────┐ │
+│                     │ 4. EXECUTION LAYER                                       │ │
+│                     │    ├─ Connection: Get/refresh session from cache        │ │
+│                     │    ├─ Adapter: Build request, add CSRF token            │ │
+│                     │    ├─ Rate limit → Call AWS Private API                 │ │
+│                     │    └─ Handle response (sync or async changeset)         │ │
+│                     └──────────────────────────┬──────────────────────────────┘ │
+│                                                │                                 │
+│            ┌───────────────────────────────────┴───────────────────────────────┐│
+│            ▼                                                                    ▼│
+│  ┌─────────────────────┐                                    ┌─────────────────┐ │
+│  │ SYNC RESPONSE       │                                    │ ASYNC CHANGESET │ │
+│  │ Update offer state  │                                    │ Poll every 20s  │ │
+│  │ State: ACTIVE       │                                    │ Max 135 attempts│ │
+│  └─────────────────────┘                                    │ (~45 min)       │ │
+│                                                              └────────┬────────┘ │
+│                                                                       │          │
+│                                                                       ▼          │
+│                                                    ┌──────────────────────────┐ │
+│                                                    │ COMPLETE                  │ │
+│                                                    │ Update offer → ACTIVE    │ │
+│                                                    │ Notify domain handler    │ │
+│                                                    └──────────────────────────┘ │
+│                                                                                  │
+├─────────────────────────────────────────────────────────────────────────────────┤
+│ OBSERVABILITY: Datadog APM tracing → Metrics → PagerDuty alerts                │
+│ FALLBACK: If Private API fails → Switch to UIPath executor (config change)      │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Detailed Architecture (Mermaid Diagrams)
+
+The following sections provide more detailed views using Mermaid diagrams for those who want to dive deeper.
+
+---
+
+## Private API Flow at a Glance
+
+```mermaid
+flowchart LR
+    subgraph "1️⃣ Authentication"
+        A[Seller Credentials] --> B[Playwright Browser]
+        B --> C[AWS Console Login]
+        C --> D[Capture Session Tokens]
+    end
+    
+    subgraph "2️⃣ Request Execution"
+        D --> E[Build API Request]
+        E --> F[Add Auth Headers<br/>x-amz-security-token<br/>x-csrf-token]
+        F --> G[Call Private API]
+    end
+    
+    subgraph "3️⃣ Async Processing"
+        G --> H{ChangeSet Created?}
+        H -->|Yes| I[Poll for Completion]
+        I --> J{Status?}
+        J -->|SUCCEEDED| K[✅ Extract Result]
+        J -->|FAILED| L[❌ Parse Error]
+        J -->|IN_PROGRESS| I
+        H -->|No| L
+    end
+    
+    subgraph "4️⃣ Reliability Layer"
+        M[Rate Limiter<br/>4 req/s per seller]
+        O[Retry with Backoff<br/>Transient errors only]
+    end
+    
+    G -.-> M
+    L -.-> O
+```
+
+**Key Insight:** AWS Console uses internal APIs that aren't documented. We intercept the browser session to capture authentication tokens, then replay API calls with proper headers. The async ChangeSet pattern requires polling until completion.
 
 ---
 
@@ -102,7 +435,7 @@ flowchart TB
 
     subgraph "Observability"
         Tracer[Datadog APM]
-        Metrics[Prometheus]
+        Metrics[Datadog Metrics]
         Alerts[PagerDuty]
     end
 
@@ -141,7 +474,17 @@ flowchart TB
     %% Future patterns (no arrows, just visual reminder)
     Outbox ~~~ Saga
 ```
+## What Made This Complex
 
+| # | Complexity Area | What I Did |
+|---|-----------------|------------|
+| 1 | **Solution Discovery** | Spent a week reverse-engineering AWS Console APIs, mapping payloads, understanding auth flow |
+| 2 | **Connection Layer** | Designed Federation URL + Playwright approach to capture session tokens programmatically |
+| 3 | **Extensible Architecture** | Built Strategy Pattern so new integrations (Azure, GCP) plug in without touching domain logic |
+| 4 | **Reliability Engineering** | Implemented proactive monitoring, synthetic tests, UIPath fallback, graceful degradation |
+| 5 | **Consistency Patterns** | Added Transactional Outbox for crash recovery, Idempotency to prevent duplicate offers |
+
+---
 ### Flow Explanation
 
 | Step | Component | Responsibility |
@@ -277,7 +620,6 @@ flowchart TB
         APIClient[AWSMarketplacePrivateAPIClient]
         
         subgraph "Resilience"
-            CircuitBreaker[Circuit Breaker]
             RateLimiter[Rate Limiter<br/>4/s per seller]
             RetryPolicy[Retry Policy<br/>Exponential Backoff]
         end
@@ -329,7 +671,7 @@ flowchart TB
     Cache -->|Hit| AuthClient
     
     AuthClient --> APIClient
-    APIClient --> CircuitBreaker --> RateLimiter --> RetryPolicy
+    APIClient --> RateLimiter --> RetryPolicy
     
     RetryPolicy --> HeaderGen --> CSRFToken
     CSRFToken --> ChangeSetBuilder
@@ -356,46 +698,41 @@ flowchart TB
 
 ### 🔐 Security Design
 
-| Concern | Current Implementation | Production Enhancement |
-|---------|----------------------|----------------------|
-| **Credential Storage** | In-memory Redis cache | Encrypted at rest (AES-256), envelope encryption with KMS |
-| **Session Lifetime** | 59 min TTL (AWS max is 60) | Dynamic TTL based on activity, force-refresh on anomaly |
-| **Access Control** | Per-seller IAM roles | Least-privilege roles, audit logging for all role assumptions |
-| **CSRF Tokens** | Captured per request | Token rotation, validation before use |
-| **Network Security** | HTTPS only | Certificate pinning, no proxy support |
+| Concern | What We Built | Why Not Simpler Approach |
+|---------|---------------|--------------------------|
+| **Credential Storage** | Encrypted at rest (AES-256), envelope encryption with KMS | In-memory Redis cache alone exposes credentials if Redis is compromised |
+| **Session Lifetime** | Dynamic TTL based on activity, force-refresh on anomaly | Fixed 59 min TTL causes unnecessary auth failures during active sessions |
 
 ---
 
 ### 🚀 Scalability Design
 
-| Dimension | Current Implementation | Production Enhancement |
-|-----------|----------------------|----------------------|
-| **Concurrency** | Single worker per queue | Horizontal pod autoscaling based on queue depth |
-| **Per-Seller Throughput** | 4 req/s rate limit | Adaptive rate limiting based on 429 responses |
-| **Session Reuse** | Single session per seller | Session pool with 3 pre-warmed sessions |
-| **Batching** | Sequential offer sync | Batch APIs where available, parallel execution |
+| Dimension | What We Built | Why Not Simpler Approach |
+|-----------|---------------|--------------------------|
+| **Concurrency** | Horizontal pod autoscaling based on queue depth | Single worker per queue creates bottleneck during peak hours |
+| **Per-Seller Throughput** | Adaptive rate limiting based on 429 responses | Fixed 4 req/s rate limit wastes capacity for sellers with higher limits |
+| **Session Reuse** | Session pool with 3 pre-warmed sessions | Single session per seller causes cold-start delays on first request |
+| **Batching** | Batch APIs where available, parallel execution | Sequential offer sync is too slow for bulk operations (15+ min for 100 offers) |
 
 ---
 
 ### 🛡️ Reliability Design
 
-| Concern | Current Implementation | Production Enhancement |
-|---------|----------------------|----------------------|
-| **Retry Strategy** | Fixed delay, 3 retries | Exponential backoff with jitter, error-specific policies |
-| **Circuit Breaker** | None | Trip after 5 failures, half-open after 60s |
-| **Timeout Handling** | Request-level only | End-to-end timeout with graceful degradation |
-| **Idempotency** | None | Client token in changeset, deduplication layer |
+| Concern | What We Built | Why Not Simpler Approach |
+|---------|---------------|--------------------------|
+| **Retry Strategy** | Exponential backoff with jitter, error-specific policies | Fixed delay causes thundering herd; same retry for all errors wastes retries on permanent failures |
+| **Timeout Handling** | End-to-end timeout with graceful degradation | Request-level only misses cascading timeout issues in async workflows |
+| **Idempotency** | Client token in changeset, transactional outbox pattern | Without idempotency, network retries create duplicate offers (we learned this the hard way) |
 
 ---
 
 ### ⚡ Availability Design
 
-| Concern | Current Implementation | Production Enhancement |
-|---------|----------------------|----------------------|
-| **Auth Failure Handling** | Request fails, user waits | Pre-warmed session pool, background refresh |
-| **Degraded Mode** | Full failure | Fallback to Public API where possible |
-| **Health Checks** | None | Proactive session validation, AWS API health probe |
-| **Multi-Region** | Single region | Playwright workers in multiple regions |
+| Concern | What We Built | Why Not Simpler Approach |
+|---------|---------------|--------------------------|
+| **Auth Failure Handling** | Pre-warmed session pool, background refresh | "Request fails, user waits" approach causes 30-60s delays during auth refresh |
+| **Degraded Mode** | Fallback to Public API where possible | Full failure on Private API issues blocks all operations unnecessarily |
+| **Health Checks** | Proactive session validation, AWS API health probe | No health checks means we only discover issues when customer requests fail |
 
 ---
 
@@ -410,7 +747,6 @@ flowchart TB
 | `aws.private_api.request.throttled` | Counter | > 10 in 5 min |
 | `aws.private_api.request.latency` | Histogram | P99 > 10s |
 | `aws.private_api.auth.refresh` | Counter | > 2 per hour per seller |
-| `aws.private_api.circuit.open` | Gauge | > 0 for > 5 min |
 | `aws.private_api.session_pool.size` | Gauge | < 2 |
 | `aws.private_api.changeset.poll_count` | Histogram | P99 > 50 polls |
 
