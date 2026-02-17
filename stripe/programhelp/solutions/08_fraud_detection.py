@@ -780,9 +780,7 @@ class TenMinWindowFraudStrategy(FraudStrategy):    def _check_if_multiple_transa
             transactions_grouped_by_user[transaction.user_id].append(transaction)
 
         for user, user_transactions in transactions_grouped_by_user.items():
-            user_transactions.sort(key= lambda x: x.ts)
-
-            i = 0
+            user_transactions.sort(key= lambda x: x.ts)            i = 0
             ten_min_window = deque()
 
             while i < len(user_transactions):

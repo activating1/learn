@@ -1289,586 +1289,894 @@ if __name__ == "__main__":
 
 ---
 
-## 7. Employee Access Management System (RBAC)
+## 7. Employee Access Management System (RBAC) — with Provenance & Deny
 
-**Problem:** Design an Employee Access Management system with the following functionalities:
-- `grant(employee_id, resource, permission)`: Grant permission on a resource to an employee
-- `revoke(employee_id, resource, permission)`: Revoke permission from an employee
-- `get(employee_id, resource)`: Get all permissions an employee has on a resource
-- `check(employee_id, resource, permission)`: Check if employee has specific permission
+**Problem:** Design an Employee Access Management subsystem with three primary operations:
 
-### Requirements
-- Support multiple resources (e.g., "database", "api", "admin_panel")
-- Support multiple permissions (e.g., "read", "write", "delete", "admin")
-- Support role-based access (optional extension)
-- Handle edge cases: non-existent employees, invalid permissions
-- Thread-safe operations
+- `grant(employee_id, resource_id, permission, metadata)` — grant a permission on a resource to an employee. `metadata` includes `granted_by`, `granted_at`, `expires_at` (optional), `reason`. Multiple grants may exist for the same employee+resource from different sources (direct vs role).
+- `revoke(employee_id, resource_id, permission, source)` — revoke a previously granted permission. If the permission was granted both directly AND via a role, only the specified source is removed.
+- `get(employee_id, resource_id)` — return the effective permission set with full provenance (source: direct grant vs role, expiry, who granted it).
+
+### Key Requirements
+1. Support **direct grants**; design allows easy extension to **roles/groups**.
+2. Handle **time-bound grants** (expired grants are not effective).
+3. Respect a defined **order of precedence**:
+   - Explicit **DENY** always overrides any ALLOW.
+   - **Direct** grants take precedence over **role** grants.
+   - Among same-source grants, **latest** grant wins.
 
 ### Follow-ups
-1. Add role-based access (roles like "admin", "developer", "viewer")
-2. Add hierarchical resources (e.g., `/projects/project1/files`)
-3. Add permission inheritance (admin includes read, write, delete)
+1. Add role-based access (predefined permission bundles)
+2. Add explicit DENY that overrides all ALLOWs
+3. Add hierarchical resources (e.g., `/projects/project1/files`)
 4. Add time-based access (permissions expire after certain time)
-5. Add audit logging for all access changes
+5. Add full audit logging for every grant/revoke action
+6. Add policy-based grants (e.g., "all engineers get read on staging")
 
 ### Approach
-1. Use composition: separate Employee, Resource, Permission entities
-2. Use Set for O(1) permission lookup
-3. Use nested dictionaries: `employee_id -> resource -> Set[permissions]`
-4. Consider permission hierarchy for inheritance
+1. **Composite key `(permission, source)`** — allows a direct grant and a role grant for the *same* permission to coexist, and be revoked independently.
+2. **GrantType enum (ALLOW / DENY)** — DENY at any source overrides all ALLOWs.
+3. **GrantSource enum (DIRECT / ROLE / GROUP / POLICY)** — with a numeric precedence map for resolution.
+4. **Resolution algorithm in `get()`**:
+   - Collect all non-expired grants for (employee, resource).
+   - Group by permission.
+   - For each permission: if any grant is DENY → denied; else highest-precedence ALLOW wins.
+5. **PermissionGrant dataclass** carries full metadata (who, when, why, expiry, source role name).
+6. **EffectivePermission** returned by `get()` includes all contributing grants + the winning resolver.
 
 ### Test Case Walkthrough
 ```
-grant("emp1", "database", "read")
-grant("emp1", "database", "write")
-grant("emp1", "api", "read")
+grant("emp1", "database", "read",  source=DIRECT, granted_by="admin")
+grant("emp1", "database", "write", source=DIRECT, granted_by="admin")
+assign_role("emp1", "database", "viewer")  → creates ROLE grant for read
 
-get("emp1", "database") → {"read", "write"}
-check("emp1", "database", "read") → True
-check("emp1", "database", "delete") → False
+get("emp1", "database")
+→ { "read":  {allowed: True, resolved_by: DIRECT (higher precedence), grants: [DIRECT, ROLE]},
+     "write": {allowed: True, resolved_by: DIRECT, grants: [DIRECT]} }
 
-revoke("emp1", "database", "write")
-get("emp1", "database") → {"read"}
+revoke("emp1", "database", "read", source=DIRECT)
+get("emp1", "database")
+→ { "read":  {allowed: True, resolved_by: ROLE (still active)},
+     "write": {allowed: True, resolved_by: DIRECT} }
+
+deny("emp1", "database", "write", denied_by="security")
+get("emp1", "database")
+→ { "read":  {allowed: True,  resolved_by: ROLE},
+     "write": {allowed: False, resolved_by: DENY (overrides ALLOW)} }
 ```
 
 ```python
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Dict, Set, List, Optional
-from enum import Enum, auto
+from typing import Dict, List, Optional, Set
+from enum import Enum
 from threading import RLock
 from collections import defaultdict
 
 
+# ═══════════════════════════════════════════════════════════════════
+# ENUMS & VALUE OBJECTS
+# ═══════════════════════════════════════════════════════════════════
+
 class Permission(Enum):
-    """Standard permission types."""
     READ = "read"
     WRITE = "write"
     DELETE = "delete"
     ADMIN = "admin"
     EXECUTE = "execute"
-    
+
     @classmethod
-    def from_string(cls, value: str) -> 'Permission':
-        """Convert string to Permission enum."""
+    def from_string(cls, value: str) -> "Permission":
         try:
             return cls(value.lower())
         except ValueError:
             raise ValueError(f"Invalid permission: {value}")
 
 
-# Permission hierarchy: higher permissions include lower ones
-PERMISSION_HIERARCHY = {
-    Permission.ADMIN: {Permission.READ, Permission.WRITE, Permission.DELETE, Permission.EXECUTE},
-    Permission.WRITE: {Permission.READ},
-    Permission.DELETE: {Permission.READ},
+class GrantType(Enum):
+    """Whether a grant ALLOWS or DENIES the permission."""
+    ALLOW = "allow"
+    DENY = "deny"
+
+
+class GrantSource(Enum):
+    """Where the permission came from — used for provenance & precedence."""
+    DIRECT = "direct"
+    ROLE = "role"
+    GROUP = "group"       # extension placeholder
+    POLICY = "policy"     # extension placeholder
+
+
+# Precedence: lower number = higher priority.
+SOURCE_PRECEDENCE: Dict[GrantSource, int] = {
+    GrantSource.DIRECT: 0,
+    GrantSource.ROLE: 1,
+    GrantSource.GROUP: 2,
+    GrantSource.POLICY: 3,
 }
 
 
+# ═══════════════════════════════════════════════════════════════════
+# DATA MODELS
+# ═══════════════════════════════════════════════════════════════════
+
 @dataclass
-class AccessGrant:
-    """Represents a single access grant with metadata."""
+class PermissionGrant:
+    """
+    A single permission grant on (employee, resource).
+    Carries full metadata for provenance tracking.
+    """
     permission: Permission
-    granted_at: datetime = field(default_factory=datetime.now)
+    grant_type: GrantType = GrantType.ALLOW
+    source: GrantSource = GrantSource.DIRECT
     granted_by: Optional[str] = None
+    granted_at: datetime = field(default_factory=datetime.now)
     expires_at: Optional[datetime] = None
-    
+    reason: Optional[str] = None
+    source_role: Optional[str] = None  # populated when source == ROLE
+
     def is_expired(self) -> bool:
         if self.expires_at is None:
             return False
         return datetime.now() > self.expires_at
 
+    def is_effective(self) -> bool:
+        return not self.is_expired()
+
+    def to_dict(self) -> dict:
+        return {
+            "permission": self.permission.value,
+            "grant_type": self.grant_type.value,
+            "source": self.source.value,
+            "granted_by": self.granted_by,
+            "granted_at": self.granted_at.isoformat(),
+            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "reason": self.reason,
+            "source_role": self.source_role,
+        }
+
 
 @dataclass
-class AuditLogEntry:
-    """Audit log for access changes."""
-    timestamp: datetime
-    action: str  # "grant" or "revoke"
-    employee_id: str
-    resource: str
+class EffectivePermission:
+    """
+    Resolved view of a single permission after precedence rules.
+    Returned by get() so the caller knows *why* a permission is allowed/denied.
+    """
     permission: Permission
+    allowed: bool
+    grants: List[PermissionGrant]          # all grants contributing
+    resolved_by: Optional[PermissionGrant]  # the winning grant
+
+    def to_dict(self) -> dict:
+        return {
+            "permission": self.permission.value,
+            "allowed": self.allowed,
+            "resolved_by": self.resolved_by.to_dict() if self.resolved_by else None,
+            "all_grants": [g.to_dict() for g in self.grants],
+        }
+
+
+@dataclass
+class AuditEntry:
+    timestamp: datetime
+    action: str
+    employee_id: str
+    resource_id: str
+    permission: Optional[Permission]
+    grant_type: Optional[GrantType] = None
+    source: Optional[GrantSource] = None
     performed_by: Optional[str] = None
+    detail: Optional[str] = None
 
 
-class AccessDeniedException(Exception):
-    """Raised when access check fails."""
-    pass
+# ═══════════════════════════════════════════════════════════════════
+# ROLE DEFINITION
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class Role:
+    name: str
+    permissions: Set[Permission]
+    description: str = ""
 
 
-class EmployeeNotFoundException(Exception):
-    """Raised when employee doesn't exist."""
-    pass
-
-
-class EmployeeAccessManager:
-    """
-    Employee Access Management System (RBAC).
-    
-    Features:
-    - Grant/revoke permissions per employee per resource
-    - Check permissions with O(1) lookup
-    - Permission hierarchy support
-    - Audit logging
-    - Thread-safe operations
-    
-    Time Complexity:
-    - grant: O(1)
-    - revoke: O(1)
-    - get: O(P) where P = permissions for that resource
-    - check: O(H) where H = hierarchy depth (typically constant)
-    """
-    
-    def __init__(self, enable_hierarchy: bool = True, enable_audit: bool = True):
-        # employee_id -> resource -> Set[Permission]
-        self._access_map: Dict[str, Dict[str, Set[Permission]]] = defaultdict(
-            lambda: defaultdict(set)
-        )
-        
-        # For detailed tracking with metadata
-        # employee_id -> resource -> permission -> AccessGrant
-        self._grants: Dict[str, Dict[str, Dict[Permission, AccessGrant]]] = defaultdict(
-            lambda: defaultdict(dict)
-        )
-        
-        self._enable_hierarchy = enable_hierarchy
-        self._enable_audit = enable_audit
-        self._audit_log: List[AuditLogEntry] = []
-        self._lock = RLock()
-    
-    def _log_audit(
-        self, 
-        action: str, 
-        employee_id: str, 
-        resource: str, 
-        permission: Permission,
-        performed_by: Optional[str] = None
-    ) -> None:
-        """Add entry to audit log."""
-        if self._enable_audit:
-            entry = AuditLogEntry(
-                timestamp=datetime.now(),
-                action=action,
-                employee_id=employee_id,
-                resource=resource,
-                permission=permission,
-                performed_by=performed_by
-            )
-            self._audit_log.append(entry)
-    
-    def grant(
-        self, 
-        employee_id: str, 
-        resource: str, 
-        permission: str | Permission,
-        granted_by: Optional[str] = None,
-        expires_in: Optional[timedelta] = None
-    ) -> bool:
-        """
-        Grant permission on a resource to an employee.
-        
-        Args:
-            employee_id: The employee identifier
-            resource: The resource name (e.g., "database", "api")
-            permission: The permission to grant
-            granted_by: Who is granting this permission
-            expires_in: Optional expiration duration
-        
-        Returns:
-            True if newly granted, False if already existed
-        """
-        if isinstance(permission, str):
-            permission = Permission.from_string(permission)
-        
-        with self._lock:
-            # Check if already granted
-            if permission in self._access_map[employee_id][resource]:
-                return False
-            
-            # Add to quick lookup map
-            self._access_map[employee_id][resource].add(permission)
-            
-            # Create detailed grant record
-            expires_at = None
-            if expires_in:
-                expires_at = datetime.now() + expires_in
-            
-            grant = AccessGrant(
-                permission=permission,
-                granted_by=granted_by,
-                expires_at=expires_at
-            )
-            self._grants[employee_id][resource][permission] = grant
-            
-            # Audit log
-            self._log_audit("grant", employee_id, resource, permission, granted_by)
-            
-            return True
-    
-    def revoke(
-        self, 
-        employee_id: str, 
-        resource: str, 
-        permission: str | Permission,
-        revoked_by: Optional[str] = None
-    ) -> bool:
-        """
-        Revoke permission from an employee.
-        
-        Returns:
-            True if revoked, False if didn't exist
-        """
-        if isinstance(permission, str):
-            permission = Permission.from_string(permission)
-        
-        with self._lock:
-            if permission not in self._access_map[employee_id][resource]:
-                return False
-            
-            # Remove from quick lookup
-            self._access_map[employee_id][resource].discard(permission)
-            
-            # Remove detailed grant
-            self._grants[employee_id][resource].pop(permission, None)
-            
-            # Cleanup empty entries
-            if not self._access_map[employee_id][resource]:
-                del self._access_map[employee_id][resource]
-            if not self._access_map[employee_id]:
-                del self._access_map[employee_id]
-            
-            # Audit log
-            self._log_audit("revoke", employee_id, resource, permission, revoked_by)
-            
-            return True
-    
-    def get(self, employee_id: str, resource: str) -> Set[str]:
-        """
-        Get all permissions an employee has on a resource.
-        
-        Returns:
-            Set of permission names (as strings)
-        """
-        with self._lock:
-            # Clean up expired grants first
-            self._cleanup_expired(employee_id, resource)
-            
-            permissions = self._access_map[employee_id][resource]
-            return {p.value for p in permissions}
-    
-    def get_all_access(self, employee_id: str) -> Dict[str, Set[str]]:
-        """
-        Get all access for an employee across all resources.
-        
-        Returns:
-            Dict of resource -> Set of permission names
-        """
-        with self._lock:
-            result = {}
-            for resource in list(self._access_map[employee_id].keys()):
-                self._cleanup_expired(employee_id, resource)
-                perms = self._access_map[employee_id][resource]
-                if perms:
-                    result[resource] = {p.value for p in perms}
-            return result
-    
-    def check(
-        self, 
-        employee_id: str, 
-        resource: str, 
-        permission: str | Permission
-    ) -> bool:
-        """
-        Check if employee has specific permission on resource.
-        Considers permission hierarchy if enabled.
-        
-        Time: O(1) without hierarchy, O(H) with hierarchy
-        """
-        if isinstance(permission, str):
-            permission = Permission.from_string(permission)
-        
-        with self._lock:
-            self._cleanup_expired(employee_id, resource)
-            
-            employee_perms = self._access_map[employee_id][resource]
-            
-            # Direct permission check
-            if permission in employee_perms:
-                return True
-            
-            # Check hierarchy (e.g., ADMIN includes READ)
-            if self._enable_hierarchy:
-                for held_perm in employee_perms:
-                    if held_perm in PERMISSION_HIERARCHY:
-                        if permission in PERMISSION_HIERARCHY[held_perm]:
-                            return True
-            
-            return False
-    
-    def require(
-        self, 
-        employee_id: str, 
-        resource: str, 
-        permission: str | Permission
-    ) -> None:
-        """
-        Require permission or raise AccessDeniedException.
-        Useful for guard clauses.
-        """
-        if not self.check(employee_id, resource, permission):
-            raise AccessDeniedException(
-                f"Employee {employee_id} does not have {permission} access to {resource}"
-            )
-    
-    def _cleanup_expired(self, employee_id: str, resource: str) -> None:
-        """Remove expired grants."""
-        grants = self._grants[employee_id][resource]
-        expired = [
-            perm for perm, grant in grants.items() 
-            if grant.is_expired()
-        ]
-        for perm in expired:
-            self._access_map[employee_id][resource].discard(perm)
-            del grants[perm]
-    
-    def get_audit_log(
-        self, 
-        employee_id: Optional[str] = None,
-        limit: int = 100
-    ) -> List[AuditLogEntry]:
-        """Get audit log entries, optionally filtered by employee."""
-        with self._lock:
-            if employee_id:
-                entries = [e for e in self._audit_log if e.employee_id == employee_id]
-            else:
-                entries = self._audit_log
-            return entries[-limit:]
-    
-    def bulk_grant(
-        self, 
-        employee_id: str, 
-        resource: str, 
-        permissions: List[str | Permission],
-        granted_by: Optional[str] = None
-    ) -> int:
-        """Grant multiple permissions at once. Returns count of newly granted."""
-        count = 0
-        for perm in permissions:
-            if self.grant(employee_id, resource, perm, granted_by):
-                count += 1
-        return count
-    
-    def revoke_all(self, employee_id: str, resource: Optional[str] = None) -> int:
-        """
-        Revoke all permissions for an employee.
-        If resource specified, only revoke for that resource.
-        Returns count of revoked permissions.
-        """
-        with self._lock:
-            count = 0
-            if resource:
-                perms = list(self._access_map[employee_id][resource])
-                for perm in perms:
-                    if self.revoke(employee_id, resource, perm):
-                        count += 1
-            else:
-                resources = list(self._access_map[employee_id].keys())
-                for res in resources:
-                    perms = list(self._access_map[employee_id][res])
-                    for perm in perms:
-                        if self.revoke(employee_id, res, perm):
-                            count += 1
-            return count
-
-
-# ============================================================
-# Role-Based Extension
-# ============================================================
-
-class Role(Enum):
-    """Predefined roles with permission sets."""
-    ADMIN = "admin"
-    DEVELOPER = "developer"
-    VIEWER = "viewer"
-    MANAGER = "manager"
-
-
-# Role to permissions mapping
-ROLE_PERMISSIONS = {
-    Role.ADMIN: {Permission.READ, Permission.WRITE, Permission.DELETE, Permission.ADMIN},
-    Role.DEVELOPER: {Permission.READ, Permission.WRITE, Permission.EXECUTE},
-    Role.VIEWER: {Permission.READ},
-    Role.MANAGER: {Permission.READ, Permission.WRITE},
+PREDEFINED_ROLES: Dict[str, Role] = {
+    "viewer": Role("viewer", {Permission.READ}, "Read-only access"),
+    "editor": Role("editor", {Permission.READ, Permission.WRITE}, "Read and write"),
+    "admin": Role(
+        "admin",
+        {Permission.READ, Permission.WRITE, Permission.DELETE, Permission.ADMIN},
+        "Full administrative access",
+    ),
+    "developer": Role(
+        "developer",
+        {Permission.READ, Permission.WRITE, Permission.EXECUTE},
+        "Developer access with execute",
+    ),
 }
 
 
-class RoleBasedAccessManager(EmployeeAccessManager):
+# ═══════════════════════════════════════════════════════════════════
+# CORE ENGINE
+# ═══════════════════════════════════════════════════════════════════
+
+class AccessManager:
     """
-    Extended access manager with role support.
-    Roles are templates that grant multiple permissions at once.
+    Employee Access Management engine.
+
+    Storage: employee_id → resource_id → (permission, source) → PermissionGrant
+    The composite key (permission, source) lets a DIRECT grant and a ROLE grant
+    for the same permission coexist and be revoked independently.
+
+    Resolution (get / check):
+      1. Collect all non-expired grants for (employee, resource).
+      2. Group by permission.
+      3. For each permission:
+         a. If ANY grant is DENY → permission is denied.
+         b. Else if ANY grant is ALLOW → permission is allowed.
+         c. Winner = highest precedence (DENY > ALLOW, then source, then recency).
     """
-    
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        # employee_id -> resource -> Set[Role]
-        self._roles: Dict[str, Dict[str, Set[Role]]] = defaultdict(
+
+    def __init__(self, enable_audit: bool = True):
+        self._grants: Dict[str, Dict[str, Dict[tuple, PermissionGrant]]] = defaultdict(
+            lambda: defaultdict(dict)
+        )
+        self._roles: Dict[str, Dict[str, Set[str]]] = defaultdict(
             lambda: defaultdict(set)
         )
-    
+        self._audit_log: List[AuditEntry] = []
+        self._enable_audit = enable_audit
+        self._lock = RLock()
+
+    # ── audit ──────────────────────────────────────────────────────
+    def _audit(self, **kwargs) -> None:
+        if self._enable_audit:
+            self._audit_log.append(AuditEntry(timestamp=datetime.now(), **kwargs))
+
+    def get_audit_log(self, employee_id: Optional[str] = None, limit: int = 100):
+        with self._lock:
+            entries = self._audit_log
+            if employee_id:
+                entries = [e for e in entries if e.employee_id == employee_id]
+            return entries[-limit:]
+
+    # ── grant ──────────────────────────────────────────────────────
+    def grant(
+        self,
+        employee_id: str,
+        resource_id: str,
+        permission: str | Permission,
+        *,
+        grant_type: str | GrantType = GrantType.ALLOW,
+        source: GrantSource = GrantSource.DIRECT,
+        granted_by: Optional[str] = None,
+        expires_at: Optional[datetime] = None,
+        expires_in: Optional[timedelta] = None,
+        reason: Optional[str] = None,
+        source_role: Optional[str] = None,
+    ) -> PermissionGrant:
+        if isinstance(permission, str):
+            permission = Permission.from_string(permission)
+        if isinstance(grant_type, str):
+            grant_type = GrantType(grant_type.lower())
+        if expires_in and not expires_at:
+            expires_at = datetime.now() + expires_in
+
+        grant_obj = PermissionGrant(
+            permission=permission, grant_type=grant_type, source=source,
+            granted_by=granted_by, expires_at=expires_at, reason=reason,
+            source_role=source_role,
+        )
+        key = (permission, source)
+
+        with self._lock:
+            self._grants[employee_id][resource_id][key] = grant_obj
+            self._audit(
+                action="grant", employee_id=employee_id, resource_id=resource_id,
+                permission=permission, grant_type=grant_type, source=source,
+                performed_by=granted_by, detail=reason,
+            )
+        return grant_obj
+
+    # ── revoke ─────────────────────────────────────────────────────
+    def revoke(
+        self,
+        employee_id: str,
+        resource_id: str,
+        permission: str | Permission,
+        source: GrantSource = GrantSource.DIRECT,
+        *,
+        revoked_by: Optional[str] = None,
+    ) -> bool:
+        if isinstance(permission, str):
+            permission = Permission.from_string(permission)
+        key = (permission, source)
+
+        with self._lock:
+            resource_grants = self._grants.get(employee_id, {}).get(resource_id, {})
+            if key not in resource_grants:
+                return False
+            del resource_grants[key]
+            if not resource_grants:
+                del self._grants[employee_id][resource_id]
+            if not self._grants[employee_id]:
+                del self._grants[employee_id]
+            self._audit(
+                action="revoke", employee_id=employee_id, resource_id=resource_id,
+                permission=permission, source=source, performed_by=revoked_by,
+            )
+            return True
+
+    # ── get — effective permissions with provenance ────────────────
+    def get(self, employee_id: str, resource_id: str) -> Dict[str, EffectivePermission]:
+        with self._lock:
+            resource_grants = self._grants.get(employee_id, {}).get(resource_id, {})
+
+            by_permission: Dict[Permission, List[PermissionGrant]] = defaultdict(list)
+            for (_perm, _src), grant_obj in resource_grants.items():
+                if grant_obj.is_effective():
+                    by_permission[_perm].append(grant_obj)
+
+            result: Dict[str, EffectivePermission] = {}
+            for perm, grants in by_permission.items():
+                denies = [g for g in grants if g.grant_type == GrantType.DENY]
+                allows = [g for g in grants if g.grant_type == GrantType.ALLOW]
+
+                if denies:
+                    resolved = self._pick_winner(denies)
+                    result[perm.value] = EffectivePermission(
+                        permission=perm, allowed=False,
+                        grants=grants, resolved_by=resolved,
+                    )
+                elif allows:
+                    resolved = self._pick_winner(allows)
+                    result[perm.value] = EffectivePermission(
+                        permission=perm, allowed=True,
+                        grants=grants, resolved_by=resolved,
+                    )
+            return result
+
+    def _pick_winner(self, grants: List[PermissionGrant]) -> PermissionGrant:
+        return min(
+            grants,
+            key=lambda g: (SOURCE_PRECEDENCE.get(g.source, 99), -g.granted_at.timestamp()),
+        )
+
+    # ── check — convenience boolean ───────────────────────────────
+    def check(self, employee_id: str, resource_id: str, permission: str | Permission) -> bool:
+        if isinstance(permission, str):
+            permission = Permission.from_string(permission)
+        effective = self.get(employee_id, resource_id)
+        ep = effective.get(permission.value)
+        return ep is not None and ep.allowed
+
+    # ── role operations ───────────────────────────────────────────
     def assign_role(
-        self, 
-        employee_id: str, 
-        resource: str, 
-        role: str | Role,
-        assigned_by: Optional[str] = None
+        self, employee_id: str, resource_id: str, role_name: str, *,
+        assigned_by: Optional[str] = None, expires_at: Optional[datetime] = None,
+        reason: Optional[str] = None,
     ) -> bool:
-        """Assign a role to an employee for a resource."""
-        if isinstance(role, str):
-            role = Role(role.lower())
-        
+        role_name = role_name.lower()
+        if role_name not in PREDEFINED_ROLES:
+            raise ValueError(f"Unknown role: {role_name}")
+        role = PREDEFINED_ROLES[role_name]
+
         with self._lock:
-            if role in self._roles[employee_id][resource]:
+            if role_name in self._roles[employee_id][resource_id]:
                 return False
-            
-            self._roles[employee_id][resource].add(role)
-            
-            # Grant all permissions from the role
-            for perm in ROLE_PERMISSIONS[role]:
-                self.grant(employee_id, resource, perm, assigned_by)
-            
+            self._roles[employee_id][resource_id].add(role_name)
+            for perm in role.permissions:
+                self.grant(
+                    employee_id, resource_id, perm, source=GrantSource.ROLE,
+                    granted_by=assigned_by, expires_at=expires_at,
+                    reason=reason or f"Role assignment: {role_name}",
+                    source_role=role_name,
+                )
+            self._audit(
+                action="assign_role", employee_id=employee_id,
+                resource_id=resource_id, permission=None,
+                performed_by=assigned_by, detail=f"Assigned role: {role_name}",
+            )
             return True
-    
+
     def remove_role(
-        self, 
-        employee_id: str, 
-        resource: str, 
-        role: str | Role
+        self, employee_id: str, resource_id: str, role_name: str, *,
+        removed_by: Optional[str] = None,
     ) -> bool:
-        """Remove a role from an employee."""
-        if isinstance(role, str):
-            role = Role(role.lower())
-        
+        role_name = role_name.lower()
+        if role_name not in PREDEFINED_ROLES:
+            raise ValueError(f"Unknown role: {role_name}")
+        role = PREDEFINED_ROLES[role_name]
+
         with self._lock:
-            if role not in self._roles[employee_id][resource]:
+            if role_name not in self._roles[employee_id][resource_id]:
                 return False
-            
-            self._roles[employee_id][resource].discard(role)
-            
-            # Only revoke permissions not covered by other roles
-            remaining_perms = set()
-            for r in self._roles[employee_id][resource]:
-                remaining_perms.update(ROLE_PERMISSIONS[r])
-            
-            for perm in ROLE_PERMISSIONS[role]:
+            self._roles[employee_id][resource_id].discard(role_name)
+
+            remaining_perms: Set[Permission] = set()
+            for other in self._roles[employee_id][resource_id]:
+                remaining_perms.update(PREDEFINED_ROLES[other].permissions)
+
+            for perm in role.permissions:
                 if perm not in remaining_perms:
-                    self.revoke(employee_id, resource, perm)
-            
+                    self.revoke(employee_id, resource_id, perm, source=GrantSource.ROLE,
+                                revoked_by=removed_by)
+            self._audit(
+                action="remove_role", employee_id=employee_id,
+                resource_id=resource_id, permission=None,
+                performed_by=removed_by, detail=f"Removed role: {role_name}",
+            )
             return True
-    
-    def get_roles(self, employee_id: str, resource: str) -> Set[str]:
-        """Get all roles for an employee on a resource."""
+
+    def get_roles(self, employee_id: str, resource_id: str) -> Set[str]:
         with self._lock:
-            return {r.value for r in self._roles[employee_id][resource]}
+            return set(self._roles[employee_id][resource_id])
+
+    # ── deny — convenience wrapper ────────────────────────────────
+    def deny(
+        self, employee_id: str, resource_id: str, permission: str | Permission, *,
+        denied_by: Optional[str] = None, reason: Optional[str] = None,
+    ) -> PermissionGrant:
+        return self.grant(
+            employee_id, resource_id, permission,
+            grant_type=GrantType.DENY, source=GrantSource.DIRECT,
+            granted_by=denied_by, reason=reason,
+        )
 
 
-# ============================================================
-# Example Usage
-# ============================================================
+# ═══════════════════════════════════════════════════════════════════
+# EXAMPLE USAGE
+# ═══════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
-    print("=" * 60)
-    print("Employee Access Management System Demo")
-    print("=" * 60)
-    
-    # Create manager
-    manager = EmployeeAccessManager(enable_hierarchy=True)
-    
-    # Grant permissions
-    print("\n1. Granting permissions:")
-    manager.grant("emp001", "database", "read", granted_by="admin")
-    manager.grant("emp001", "database", "write", granted_by="admin")
-    manager.grant("emp001", "api", "read")
-    manager.grant("emp002", "database", "admin")  # Admin includes all
-    
-    print(f"   emp001 on database: {manager.get('emp001', 'database')}")
-    print(f"   emp001 on api: {manager.get('emp001', 'api')}")
-    print(f"   emp002 on database: {manager.get('emp002', 'database')}")
-    
-    # Check permissions
-    print("\n2. Checking permissions:")
-    print(f"   emp001 has READ on database? {manager.check('emp001', 'database', 'read')}")
-    print(f"   emp001 has DELETE on database? {manager.check('emp001', 'database', 'delete')}")
-    print(f"   emp002 has DELETE on database? {manager.check('emp002', 'database', 'delete')}")
-    print("   (emp002 has ADMIN which includes DELETE via hierarchy)")
-    
-    # Revoke permission
-    print("\n3. Revoking permissions:")
-    manager.revoke("emp001", "database", "write")
-    print(f"   emp001 on database after revoke: {manager.get('emp001', 'database')}")
-    
-    # Get all access
-    print("\n4. All access for emp001:")
-    print(f"   {manager.get_all_access('emp001')}")
-    
-    # Audit log
-    print("\n5. Audit log:")
-    for entry in manager.get_audit_log(limit=5):
-        print(f"   [{entry.timestamp.strftime('%H:%M:%S')}] {entry.action}: "
-              f"{entry.employee_id} - {entry.resource}/{entry.permission.value}")
-    
-    # Role-based access demo
-    print("\n" + "=" * 60)
-    print("Role-Based Access Demo")
-    print("=" * 60)
-    
-    rbac = RoleBasedAccessManager()
-    
-    # Assign roles
-    rbac.assign_role("emp003", "project_x", "developer")
-    rbac.assign_role("emp004", "project_x", "admin")
-    
-    print(f"\nemp003 roles: {rbac.get_roles('emp003', 'project_x')}")
-    print(f"emp003 permissions: {rbac.get('emp003', 'project_x')}")
-    print(f"\nemp004 roles: {rbac.get_roles('emp004', 'project_x')}")
-    print(f"emp004 permissions: {rbac.get('emp004', 'project_x')}")
-    
-    # Check with require (guard clause)
-    print("\n6. Using require() as guard clause:")
-    try:
-        rbac.require("emp003", "project_x", "read")
-        print("   emp003 can read project_x ✓")
-    except AccessDeniedException as e:
-        print(f"   Access denied: {e}")
-    
-    try:
-        rbac.require("emp003", "project_x", "admin")
-        print("   emp003 has admin on project_x ✓")
-    except AccessDeniedException as e:
-        print(f"   Access denied: {e}")
+    mgr = AccessManager()
+
+    # 1. Basic grant / get / check
+    mgr.grant("emp1", "database", "read", granted_by="admin", reason="onboarding")
+    mgr.grant("emp1", "database", "write", granted_by="admin")
+
+    effective = mgr.get("emp1", "database")
+    print(f"emp1 on database: {set(effective.keys())}")
+    # → {'read', 'write'}
+
+    print(f"check(read)   = {mgr.check('emp1', 'database', 'read')}")   # True
+    print(f"check(delete) = {mgr.check('emp1', 'database', 'delete')}") # False
+
+    # 2. Revoke only one source
+    mgr.assign_role("emp1", "database", "viewer")  # adds ROLE read
+    mgr.revoke("emp1", "database", "read", source=GrantSource.DIRECT)
+    # ROLE read survives
+    print(f"After revoking DIRECT read: {mgr.check('emp1', 'database', 'read')}")  # True
+
+    # 3. Explicit DENY overrides everything
+    mgr.deny("emp1", "database", "write", denied_by="security", reason="audit freeze")
+    effective = mgr.get("emp1", "database")
+    print(f"write allowed? {effective['write'].allowed}")  # False
+
+    # 4. Time-bound grant
+    mgr.grant(
+        "emp2", "staging", "write",
+        granted_by="lead",
+        expires_at=datetime(2020, 1, 1),  # already expired
+    )
+    print(f"Expired grant effective? {mgr.check('emp2', 'staging', 'write')}")  # False
+
+    # 5. Provenance
+    mgr.assign_role("emp3", "service", "developer", assigned_by="eng_mgr")
+    effective = mgr.get("emp3", "service")
+    for p, ep in sorted(effective.items()):
+        print(f"  {p}: source={ep.resolved_by.source.value}, role={ep.resolved_by.source_role}")
 ```
 
 ### Complexity Analysis
 
-| Operation | Time Complexity | Space Complexity |
-|-----------|-----------------|------------------|
-| grant | O(1) | O(1) |
-| revoke | O(1) | O(1) |
-| get | O(P) where P = permissions | O(P) |
-| check (no hierarchy) | O(1) | O(1) |
-| check (with hierarchy) | O(H) where H = held permissions | O(1) |
-| get_all_access | O(R × P) | O(R × P) |
+| Operation              | Time                | Space   |
+|------------------------|---------------------|---------|
+| grant                  | O(1)                | O(1)    |
+| revoke                 | O(1)                | O(1)    |
+| get (effective perms)  | O(P) P = grants     | O(P)    |
+| check                  | O(P)                | O(1)    |
+| assign_role            | O(R) R = role perms | O(R)    |
+| remove_role            | O(R)                | O(R)    |
 
 ### Key Design Decisions
 
-1. **Composition over Inheritance**: Separate Permission, AccessGrant, Role classes
-2. **Permission Hierarchy**: ADMIN includes READ, WRITE, DELETE
-3. **Thread Safety**: RLock for all operations
-4. **Audit Trail**: Every grant/revoke is logged
-5. **Expiration Support**: Permissions can have TTL
-6. **Role Templates**: Roles are pre-defined permission bundles
+1. **Composite key `(permission, source)`** — a direct grant and a role grant for the same permission coexist. Revoking one does not affect the other.
+2. **GrantType ALLOW / DENY** — explicit DENY at any source overrides all ALLOWs (deny-wins model).
+3. **GrantSource precedence** — DIRECT > ROLE > GROUP > POLICY. The "resolved_by" field in get() tells the caller which grant won and why.
+4. **PermissionGrant metadata** — every grant carries `granted_by`, `granted_at`, `expires_at`, `reason`, `source_role` for full audit provenance.
+5. **EffectivePermission** — get() returns not just a boolean per permission but the winning grant AND all contributing grants, so callers can build rich UIs.
+6. **Thread Safety** — RLock for all operations.
+7. **Audit Trail** — every grant/revoke/assign_role/remove_role is logged.
 
 ### Edge Cases Handled
-- Granting already-granted permission → returns False
-- Revoking non-existent permission → returns False
-- Checking non-existent employee → returns False (not exception)
-- Expired permissions → automatically cleaned up on access
+- Non-existent employee → get() returns empty dict, check() returns False
+- Revoking non-existent grant → returns False
+- Expired grants → automatically excluded during resolution (lazy cleanup)
+- Double grant (same permission + source) → overwrites with latest metadata
+- Removing a role when another role covers same permission → permission preserved
+
+---
+
+## 8. HashMap from Scratch (Hashing, Collisions, Resizing, Concurrency)
+
+**Problem:** Implement a fully-featured HashMap data structure covering:
+
+1. **Hashing** — deterministic hash function, distributing keys uniformly across buckets.
+2. **Collision handling** — separate chaining with linked-list buckets.
+3. **Resizing** — automatic grow (double) and shrink (halve) when load factor thresholds are crossed.
+4. **Load factor** — configurable upper/lower bounds; resize triggers when `size / capacity > upper_threshold`.
+5. **Concurrency** — a `ConcurrentHashMap` variant using per-segment striped locks so that operations on different segments proceed in parallel.
+
+### Operations
+- `put(key, value)` — insert or update. Amortised O(1).
+- `get(key)` — lookup. O(1) expected.
+- `remove(key)` — delete. O(1) expected.
+- `contains(key)` — membership test.
+- `keys() / values() / items()` — iteration helpers.
+
+### Follow-ups
+1. Implement open addressing (linear probing) instead of chaining
+2. Add `ConcurrentHashMap` with striped segment locks
+3. Support custom hash functions
+4. Implement Robin Hood hashing for better cache performance
+5. Add iterator invalidation detection (fail-fast on concurrent modification)
+
+### Approach
+
+**Hashing:**
+- `index = abs(hash(key)) % capacity`
+- Python's built-in `hash()` is used; pluggable via constructor.
+
+**Collision Resolution — Separate Chaining:**
+- Each bucket is a singly-linked list of `Node(key, value, next)`.
+- On collision, new nodes are **prepended** (O(1)).
+- Lookup walks the chain comparing keys with `==`.
+
+**Resizing:**
+- **Grow** when `size / capacity > 0.75` → double capacity, rehash all entries.
+- **Shrink** when `size / capacity < 0.25` AND `capacity > initial` → halve capacity.
+- Rehash is O(n) but amortised O(1) per operation.
+
+**Why load factor 0.75?**
+- At α = 0.75, expected chain length is 0.75 — nearly every lookup inspects ≤ 1 node.
+- Higher α saves memory but degrades to O(n) chains.
+- Lower α wastes memory. 0.75 is the classic trade-off (Java HashMap default).
+
+**Concurrency — Striped Locks:**
+- Split buckets into N segments, each with its own `RLock`.
+- `segment_index = hash(key) % num_segments`.
+- Operations on keys in different segments proceed fully in parallel.
+- A single global lock would serialise everything; lock-per-bucket is too fine-grained.
+- 16 segments gives near-linear scaling for ≤ 16 concurrent writers.
+
+### Test Case Walkthrough
+```
+HashMap(capacity=4, load_factor_upper=0.75)
+
+put("a", 1)  → idx=hash("a")%4=1, bucket[1]=[a:1],       size=1, LF=0.25
+put("b", 2)  → idx=hash("b")%4=2, bucket[2]=[b:2],       size=2, LF=0.50
+put("c", 3)  → idx=hash("c")%4=3, bucket[3]=[c:3],       size=3, LF=0.75
+put("d", 4)  → LF would be 1.0 > 0.75 → RESIZE to capacity=8, rehash all
+               idx=hash("d")%8=..., size=4, LF=0.50
+
+get("a")     → idx=hash("a")%8, walk chain, find key "a" → return 1
+get("z")     → idx=hash("z")%8, walk chain, no match     → return None
+
+remove("b")  → idx=hash("b")%8, walk chain, splice node out → size=3
+
+--- Collision scenario (capacity=2) ---
+put("x", 10) → idx=0, bucket[0]=[x:10]
+put("y", 20) → idx=0, bucket[0]=[y:20 → x:10]   (collision! chained)
+get("x")     → idx=0, walk: y(skip) → x(match) → return 10
+```
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from threading import RLock
+from typing import Any, Callable, Iterator, List, Optional, Tuple
+
+
+# ═══════════════════════════════════════════════════════════════════
+# NODE — linked-list entry for separate chaining
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class Node:
+    """Single entry in a hash bucket (singly-linked list)."""
+    key: Any
+    value: Any
+    next: Optional["Node"] = None
+
+
+# ═══════════════════════════════════════════════════════════════════
+# HASHMAP
+# ═══════════════════════════════════════════════════════════════════
+
+class HashMap:
+    """
+    Hash map using separate chaining for collision resolution.
+
+    _buckets: list[Node | None] — array of linked-list heads.
+    _size:    current number of key-value pairs.
+    _capacity: length of the bucket array.
+
+    index = abs(hash(key)) % capacity
+    """
+
+    DEFAULT_CAPACITY = 16
+    LOAD_FACTOR_UPPER = 0.75
+    LOAD_FACTOR_LOWER = 0.25
+
+    def __init__(
+        self,
+        capacity: int = DEFAULT_CAPACITY,
+        load_factor_upper: float = LOAD_FACTOR_UPPER,
+        load_factor_lower: float = LOAD_FACTOR_LOWER,
+        hash_fn: Optional[Callable[[Any], int]] = None,
+    ):
+        self._initial_capacity = max(capacity, 1)
+        self._capacity = self._initial_capacity
+        self._load_factor_upper = load_factor_upper
+        self._load_factor_lower = load_factor_lower
+        self._hash_fn = hash_fn or hash
+        self._buckets: List[Optional[Node]] = [None] * self._capacity
+        self._size = 0
+
+    def _hash(self, key: Any) -> int:
+        return abs(self._hash_fn(key)) % self._capacity
+
+    # ── core operations ───────────────────────────────────────────
+
+    def put(self, key: Any, value: Any) -> None:
+        idx = self._hash(key)
+        node = self._buckets[idx]
+
+        while node is not None:
+            if node.key == key:
+                node.value = value  # update existing
+                return
+            node = node.next
+
+        # Prepend new node
+        new_node = Node(key=key, value=value, next=self._buckets[idx])
+        self._buckets[idx] = new_node
+        self._size += 1
+
+        if self._size / self._capacity > self._load_factor_upper:
+            self._resize(self._capacity * 2)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        idx = self._hash(key)
+        node = self._buckets[idx]
+        while node is not None:
+            if node.key == key:
+                return node.value
+            node = node.next
+        return default
+
+    def remove(self, key: Any) -> bool:
+        idx = self._hash(key)
+        node = self._buckets[idx]
+        prev = None
+
+        while node is not None:
+            if node.key == key:
+                if prev is None:
+                    self._buckets[idx] = node.next
+                else:
+                    prev.next = node.next
+                self._size -= 1
+
+                if (
+                    self._capacity > self._initial_capacity
+                    and self._size / self._capacity < self._load_factor_lower
+                ):
+                    self._resize(max(self._capacity // 2, self._initial_capacity))
+                return True
+            prev = node
+            node = node.next
+        return False
+
+    def contains(self, key: Any) -> bool:
+        sentinel = object()
+        return self.get(key, sentinel) is not sentinel
+
+    # ── resizing ──────────────────────────────────────────────────
+
+    def _resize(self, new_capacity: int) -> None:
+        """Rehash all entries into new bucket array.  O(n)."""
+        old_buckets = self._buckets
+        self._capacity = new_capacity
+        self._buckets = [None] * self._capacity
+        self._size = 0
+        for head in old_buckets:
+            node = head
+            while node is not None:
+                self.put(node.key, node.value)
+                node = node.next
+
+    # ── iteration ─────────────────────────────────────────────────
+
+    def keys(self) -> List[Any]:
+        return [k for k, _ in self.items()]
+
+    def values(self) -> List[Any]:
+        return [v for _, v in self.items()]
+
+    def items(self) -> List[Tuple[Any, Any]]:
+        result = []
+        for head in self._buckets:
+            node = head
+            while node is not None:
+                result.append((node.key, node.value))
+                node = node.next
+        return result
+
+    # ── dunder methods ────────────────────────────────────────────
+
+    def __contains__(self, key): return self.contains(key)
+    def __setitem__(self, key, value): self.put(key, value)
+    def __getitem__(self, key):
+        s = object()
+        v = self.get(key, s)
+        if v is s: raise KeyError(key)
+        return v
+    def __delitem__(self, key):
+        if not self.remove(key): raise KeyError(key)
+    def __len__(self): return self._size
+    def __iter__(self): return iter(self.keys())
+    def __repr__(self):
+        return "HashMap({" + ", ".join(f"{k!r}: {v!r}" for k, v in self.items()) + "})"
+
+    # ── diagnostics ───────────────────────────────────────────────
+
+    @property
+    def capacity(self) -> int: return self._capacity
+
+    @property
+    def load_factor(self) -> float:
+        return self._size / self._capacity if self._capacity else 0.0
+
+    def bucket_lengths(self) -> List[int]:
+        lengths = []
+        for head in self._buckets:
+            c, n = 0, head
+            while n: c += 1; n = n.next
+            lengths.append(c)
+        return lengths
+
+
+# ═══════════════════════════════════════════════════════════════════
+# CONCURRENT HASHMAP — striped-lock variant
+# ═══════════════════════════════════════════════════════════════════
+
+class ConcurrentHashMap:
+    """
+    Thread-safe hash map using segment-level striped locks.
+
+    N segments, each an independent HashMap guarded by its own RLock.
+    segment_index = hash(key) % num_segments.
+
+    Operations on keys in different segments proceed in parallel.
+    Each segment resizes independently.
+    """
+
+    def __init__(self, num_segments: int = 16, segment_capacity: int = 16,
+                 load_factor_upper: float = 0.75):
+        self._num_segments = max(num_segments, 1)
+        self._segments = [
+            HashMap(capacity=segment_capacity, load_factor_upper=load_factor_upper)
+            for _ in range(self._num_segments)
+        ]
+        self._locks = [RLock() for _ in range(self._num_segments)]
+
+    def _seg(self, key: Any) -> tuple:
+        idx = abs(hash(key)) % self._num_segments
+        return self._segments[idx], self._locks[idx]
+
+    def put(self, key, value):
+        seg, lock = self._seg(key)
+        with lock: seg.put(key, value)
+
+    def get(self, key, default=None):
+        seg, lock = self._seg(key)
+        with lock: return seg.get(key, default)
+
+    def remove(self, key) -> bool:
+        seg, lock = self._seg(key)
+        with lock: return seg.remove(key)
+
+    def contains(self, key) -> bool:
+        seg, lock = self._seg(key)
+        with lock: return seg.contains(key)
+
+    def size(self) -> int:
+        total = 0
+        for seg, lock in zip(self._segments, self._locks):
+            with lock: total += len(seg)
+        return total
+
+    def items(self):
+        result = []
+        for seg, lock in zip(self._segments, self._locks):
+            with lock: result.extend(seg.items())
+        return result
+
+    def __contains__(self, key): return self.contains(key)
+    def __setitem__(self, key, value): self.put(key, value)
+    def __getitem__(self, key):
+        seg, lock = self._seg(key)
+        with lock: return seg[key]
+    def __delitem__(self, key):
+        seg, lock = self._seg(key)
+        with lock: del seg[key]
+    def __len__(self): return self.size()
+
+
+# ═══════════════════════════════════════════════════════════════════
+# EXAMPLE USAGE
+# ═══════════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    # Basic HashMap
+    hm = HashMap(capacity=4)
+    hm.put("name", "Alice")
+    hm.put("age", 30)
+    print(f"get('name') = {hm.get('name')}")  # Alice
+    print(f"capacity={hm.capacity}, LF={hm.load_factor:.2f}")
+
+    # Trigger resize
+    for i in range(20):
+        hm.put(i, i * 10)
+    print(f"After 20 inserts: capacity={hm.capacity}, LF={hm.load_factor:.3f}")
+    print(f"Bucket lengths: {hm.bucket_lengths()}")
+
+    # ConcurrentHashMap — multi-threaded
+    import threading
+    chm = ConcurrentHashMap(num_segments=4)
+    def worker(tid):
+        for i in range(100):
+            chm.put(f"t{tid}_k{i}", tid * 1000 + i)
+    threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    print(f"ConcurrentHashMap size after 4 threads x 100 = {chm.size()}")
+```
+
+### Complexity Analysis
+
+| Operation | Time (expected) | Time (worst) | Space |
+|-----------|-----------------|--------------|-------|
+| put       | O(1) amortised  | O(n) resize  | O(1)  |
+| get       | O(1)            | O(n) chain   | O(1)  |
+| remove    | O(1)            | O(n) chain   | O(1)  |
+| resize    | O(n)            | O(n)         | O(n)  |
+| contains  | O(1)            | O(n) chain   | O(1)  |
+
+Load factor α = n / capacity. Average chain length = α. When α ≤ 0.75, nearly every lookup touches ≤ 1 node.
+
+### Key Design Decisions
+
+1. **Separate Chaining** — simpler than open addressing, handles high load gracefully (chains grow, but never need tombstones/probing).
+2. **Prepend on insert** — O(1) insertion at chain head; order doesn't matter for a map.
+3. **Automatic grow + shrink** — grow at 0.75, shrink at 0.25. Prevents both long chains and wasted memory.
+4. **Rehash copies all entries** — on resize, every entry gets a new `hash(key) % new_capacity` index. O(n) but amortised O(1).
+5. **Striped locks for concurrency** — N segments with independent locks. Near-linear throughput scaling up to N concurrent writers. Avoids single-lock bottleneck.
+6. **Each segment resizes independently** — no global lock for resize; only the affected segment is locked.
+7. **Pluggable hash function** — constructor accepts `hash_fn` for testing or custom hashing.
+
+### Why Not Open Addressing?
+- Open addressing (linear probing, Robin Hood) has better cache locality.
+- But deletion requires tombstones, clustering degrades under high load, and resizing is more complex.
+- For an interview, separate chaining is cleaner to implement and explain.
+
+### Edge Cases Handled
+- Empty map → get returns default, remove returns False
+- Update existing key → value replaced, size unchanged
+- Various key types → anything hashable (int, str, tuple, float)
+- Very small capacity (1 or 2) → immediate resize on first inserts
+- Shrink never goes below initial capacity
 

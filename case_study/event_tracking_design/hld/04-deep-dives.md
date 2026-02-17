@@ -245,6 +245,48 @@ V1 writes directly to DB on every request:
 | Data loss risk | High (DB failure) | Near zero (3x replication) |
 | Multi-consumer | Not supported | Stream + Store + Alerts |
 
+### Clarification: S3 Writer vs Kafka Internal Snapshots
+
+Kafka has its own **internal log segments** stored on broker disks (and optionally tiered to S3
+via [Kafka Tiered Storage](https://cwiki.apache.org/confluence/display/KAFKA/KIP-405)). This is
+Kafka's internal durability mechanism — it's how Kafka retains messages for the 7-day retention
+window. These internal segments are **not queryable** by analytics tools; they exist purely for
+Kafka's own replay/consumer capabilities.
+
+The **S3 Writer** in the pipeline is a completely **separate Kafka consumer process** — typically
+implemented using **Kafka Connect S3 Sink Connector** or a custom consumer. It:
+
+1. Reads raw events from the `raw-events` Kafka topic
+2. Buffers them into hourly batches
+3. Converts to **Parquet format** (columnar, compressed)
+4. Writes to S3 partitioned by `date/event_type`
+
+```
+Two different S3 interactions — don't confuse them:
+
+┌──────────────────────────────────────────────────────────────┐
+│                                                              │
+│  Kafka Internal (Tiered Storage)    S3 Writer (Consumer)     │
+│  ┌──────────────────────┐          ┌──────────────────────┐ │
+│  │ Kafka log segments   │          │ Structured Parquet   │ │
+│  │ on S3                │          │ files on S3          │ │
+│  │                      │          │                      │ │
+│  │ Purpose: Kafka's     │          │ Purpose: Your data   │ │
+│  │ own durability &     │          │ lake for archival,   │ │
+│  │ consumer replay      │          │ ML training,         │ │
+│  │                      │          │ compliance, ad-hoc   │ │
+│  │ Queryable? NO        │          │ queries via Athena   │ │
+│  │ Format: Kafka binary │          │                      │ │
+│  │ Retention: 7 days    │          │ Queryable? YES       │ │
+│  │                      │          │ Format: Parquet      │ │
+│  └──────────────────────┘          │ Retention: 2 years   │ │
+│                                    └──────────────────────┘ │
+└──────────────────────────────────────────────────────────────┘
+```
+
+The S3 Writer is the **cold tier** in our tiered storage strategy (see Deep Dive 4). It's a
+dedicated process whose only job is to reliably land raw events into S3 for long-term storage.
+
 ---
 
 ## Deep Dive 3: Real-Time Stream Processing
@@ -303,6 +345,158 @@ Querying raw events for "clicks per hour":
 │                                                                             │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
+
+### Why Not Skip Flink and Query Raw Events in ClickHouse Directly?
+
+A valid question: Kafka → ClickHouse (raw events) → query at read time. Why add Flink at all?
+
+**It works for low-scale / ad-hoc queries, but breaks down for dashboards at scale:**
+
+| Concern | Raw OLAP Query | Flink Pre-Aggregation |
+|---------|---------------|----------------------|
+| **Query cost** | Scans millions of rows per query (`SELECT count(*) FROM events WHERE type='click' GROUP BY toStartOfHour(ts)`) | Reads ~24 pre-computed rows (one per hour) |
+| **Repeated computation** | 100 dashboard users = same expensive query runs 100 times | Flink computes **once**, stores result, 100 users read the cached result |
+| **Latency** | 1-5 seconds for ClickHouse scan | < 5ms from Redis, 10-50ms from ClickHouse pre-agg table |
+| **Resource contention** | Heavy dashboard queries compete with ingestion writes for ClickHouse resources | Dashboard reads are cheap lookups; ingestion path is separate |
+| **Real-time** | ClickHouse is near-real-time (micro-batch inserts every few seconds) | Flink + Redis = true streaming, sub-second latency |
+| **Cost at scale** | ClickHouse needs bigger cluster to handle concurrent scans | Pre-agg tables are tiny; Redis is 1 GB |
+
+**When raw OLAP is sufficient (skip Flink):**
+- Ad-hoc exploratory queries (data analyst investigating a specific anomaly)
+- Low QPS dashboard (viewed by 2-3 people, refreshes every 30 seconds)
+- Metrics with high cardinality breakdowns where pre-aggregation state would explode
+
+**When Flink pre-aggregation is necessary:**
+- High QPS dashboards (100+ concurrent viewers, 1-second refresh)
+- Sub-second latency requirements (live monitoring, alerting)
+- Known, well-defined metrics that are repeatedly queried (clicks/hour, DAU, revenue/hour)
+- Feeding downstream systems (alerts, anomaly detection) without polling a DB
+
+In this design, we do **both**: raw events go to ClickHouse for ad-hoc queries, AND Flink
+pre-aggregates for dashboards. They serve different access patterns.
+
+### Where Exactly Does Flink Output Data?
+
+Flink has **three output sinks**, each serving a different access pattern:
+
+```
+                    ┌──────────────────────────────────────────────┐
+                    │             Apache Flink                       │
+                    │                                               │
+                    │  keyBy(event_type)                            │
+                    │    .window(TumblingEventTime(1 hour))        │
+                    │    .aggregate(count, countDistinct, sum)     │
+                    │                                               │
+                    │  Also: 1-minute micro-batch windows          │
+                    │        for near-real-time dashboard           │
+                    └────────┬──────────┬──────────┬───────────────┘
+                             │          │          │
+                    ┌────────┘          │          └────────┐
+                    ▼                   ▼                   ▼
+        ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐
+        │  Redis TimeSeries │ │   ClickHouse     │ │  Kafka Topic     │
+        │                  │ │  Pre-Agg Tables   │ │ aggregated-events│
+        ├──────────────────┤ ├──────────────────┤ ├──────────────────┤
+        │ WHAT: Minute &   │ │ WHAT: Rows like  │ │ WHAT: Same agg   │
+        │ hour-level       │ │ (hour, type,     │ │ results as Kafka │
+        │ counters, e.g.   │ │  count, uniques) │ │ messages         │
+        │ ts:click:hourly  │ │                  │ │                  │
+        │ = 45230          │ │ INSERT INTO      │ │                  │
+        │                  │ │ hourly_aggs      │ │                  │
+        ├──────────────────┤ ├──────────────────┤ ├──────────────────┤
+        │ WHY: Powers      │ │ WHY: Powers      │ │ WHY: Downstream  │
+        │ real-time        │ │ historical       │ │ consumers:       │
+        │ dashboards       │ │ analytics UI,    │ │ alerting,        │
+        │ with < 5ms reads │ │ trend reports    │ │ anomaly          │
+        │                  │ │ 10-50ms reads    │ │ detection,       │
+        │                  │ │                  │ │ external systems │
+        ├──────────────────┤ ├──────────────────┤ ├──────────────────┤
+        │ RETENTION:       │ │ RETENTION:       │ │ RETENTION:       │
+        │ 7 days (minute)  │ │ 90 days          │ │ 7 days (Kafka)   │
+        │ 90 days (hourly) │ │                  │ │                  │
+        └──────────────────┘ └──────────────────┘ └──────────────────┘
+```
+
+**Why three sinks instead of one?**
+- Redis = optimized for **speed** (< 5ms, but limited storage and no complex queries)
+- ClickHouse = optimized for **flexibility** (supports GROUP BY, filters, joins on pre-agg data)
+- Kafka topic = optimized for **decoupling** (downstream systems subscribe without querying a DB)
+
+### Different Metrics: New Windows or New Keys?
+
+For a new metric, the approach depends on **what's changing**:
+
+**Same time granularity, different grouping → add a new `keyBy`, same window:**
+```python
+# Clicks per hour (existing)
+events.keyBy("event_type") \
+      .window(TumblingEventTimeWindows.of(Time.hours(1))) \
+      .aggregate(CountAgg())
+
+# Clicks per hour PER USER → same window, different key
+events.keyBy("user_id", "event_type") \
+      .window(TumblingEventTimeWindows.of(Time.hours(1))) \
+      .aggregate(CountAgg())
+
+# Clicks per hour PER PAGE → same window, different key
+events.keyBy("page_url", "event_type") \
+      .window(TumblingEventTimeWindows.of(Time.hours(1))) \
+      .aggregate(CountAgg())
+```
+
+**Different time granularity → add a new window:**
+```python
+# Clicks per 5 minutes (for alerting)
+events.keyBy("event_type") \
+      .window(TumblingEventTimeWindows.of(Time.minutes(5))) \
+      .aggregate(CountAgg())
+
+# Clicks per day (for daily reports)
+events.keyBy("event_type") \
+      .window(TumblingEventTimeWindows.of(Time.days(1))) \
+      .aggregate(CountAgg())
+```
+
+**All these can run in the same Flink job** using a fan-out pattern:
+
+```
+                         Kafka raw-events
+                              │
+                              ▼
+                    ┌─────────────────────┐
+                    │     Flink Job        │
+                    │                     │
+                    │  Source: Kafka       │
+                    │         │            │
+                    │    ┌────┴────┐       │
+                    │    │ Fan-out │       │
+                    │    └┬───┬───┬┘       │
+                    │     │   │   │        │
+                    │     ▼   ▼   ▼        │
+                    │   ┌───┐┌───┐┌───┐    │
+                    │   │W1 ││W2 ││W3 │    │
+                    │   │1hr││1hr││5m │    │
+                    │   │by ││by ││by │    │
+                    │   │typ││usr││typ│    │
+                    │   └─┬─┘└─┬─┘└─┬─┘    │
+                    │     │    │    │       │
+                    │     ▼    ▼    ▼       │
+                    │   Sinks (Redis,       │
+                    │   ClickHouse, Kafka)  │
+                    └─────────────────────┘
+```
+
+**Scalability concern — high cardinality keys:**
+
+| Key | Cardinality | Flink State | Recommendation |
+|-----|------------|-------------|----------------|
+| `event_type` | ~50 | Tiny | Pre-aggregate in Flink |
+| `page_url` | ~10,000 | Moderate | Pre-aggregate in Flink |
+| `user_id` | ~50 million | Huge (GB of state) | **Don't pre-aggregate in Flink** — write raw events to ClickHouse and let it handle per-user breakdowns at query time |
+| `user_id × page_url` | Billions | Explodes | Definitely use ClickHouse raw queries |
+
+**Rule of thumb:** Pre-aggregate in Flink for **low-to-medium cardinality** dimensions that are
+queried frequently. Use ClickHouse raw tables for **high-cardinality** or **exploratory** queries.
 
 ### Redis Time Series Structure
 
