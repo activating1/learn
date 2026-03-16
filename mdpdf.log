@@ -1,0 +1,66 @@
+    INFO: 2026-02-20 23:28:55,794:               log.py:   20: Logging to /Users/nikhilgupta/learn/mdpdf.log
+   DEBUG: 2026-02-20 23:28:55,794:               cli.py:  103: case_study/document_review_system_design/README.md
+   DEBUG: 2026-02-20 23:28:55,794:               cli.py:  103: case_study/document_review_system_design/hld/01-requirements-and-entities.md
+   DEBUG: 2026-02-20 23:28:55,795:               cli.py:  103: case_study/document_review_system_design/hld/02-api-design.md
+   DEBUG: 2026-02-20 23:28:55,795:               cli.py:  103: case_study/document_review_system_design/hld/03-basic-hld.md
+   DEBUG: 2026-02-20 23:28:55,795:               cli.py:  103: case_study/document_review_system_design/hld/04-deep-dives.md
+   DEBUG: 2026-02-20 23:28:55,795:               cli.py:  103: case_study/document_review_system_design/hld/05-final-hld.md
+    INFO: 2026-02-20 23:28:55,795:         converter.py:   14: case_study/document_review_system_design/README.md
+   DEBUG: 2026-02-20 23:28:55,798:      pdf_renderer.py:  470: printSegment: 📄 Document Review System (Rippling Audit) - System Design Case
+   DEBUG: 2026-02-20 23:28:55,900:      pdf_renderer.py:  470: printSegment: Study
+   DEBUG: 2026-02-20 23:28:55,901:      pdf_renderer.py:  470: printSegment: Overview
+   DEBUG: 2026-02-20 23:28:55,903:      pdf_renderer.py:  470: printSegment: This case study presents a comprehensive High-Level Design (HLD) for a scalable document review system where
+   DEBUG: 2026-02-20 23:28:55,904:      pdf_renderer.py:  470: printSegment: Rippling
+   DEBUG: 2026-02-20 23:28:55,905:      pdf_renderer.py:  470: printSegment: '
+   DEBUG: 2026-02-20 23:28:55,920:      pdf_renderer.py:  470: printSegment: s customers upload documents (tax forms, compliance certificates, identity documents, employment
+   DEBUG: 2026-02-20 23:28:55,926:      pdf_renderer.py:  470: printSegment: verification, etc.) for review by an internal audit team. Each document has a time-to-review SLA, and the system
+   DEBUG: 2026-02-20 23:28:55,927:      pdf_renderer.py:  470: printSegment: must manage reviewer workload, enforce deadlines, handle large file uploads, and provide real-time status visibility
+   DEBUG: 2026-02-20 23:28:55,928:      pdf_renderer.py:  470: printSegment: to customers.
+   DEBUG: 2026-02-20 23:28:55,928:      pdf_renderer.py:  470: printSegment: Scale Assumptions
+   DEBUG: 2026-02-20 23:28:55,929:      pdf_renderer.py:  470: printSegment: | Metric | Value | Notes |
+   DEBUG: 2026-02-20 23:28:55,929:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,929:      pdf_renderer.py:  470: printSegment: |--------|-------|-------|
+   DEBUG: 2026-02-20 23:28:55,929:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,930:      pdf_renderer.py:  470: printSegment: | Rippling customer companies | 20,000+ | SMBs to enterprises |
+   DEBUG: 2026-02-20 23:28:55,930:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,931:      pdf_renderer.py:  470: printSegment: |
+   DEBUG: 2026-02-20 23:28:55,932:      pdf_renderer.py:  470: printSegment: Employees across all customers | 5 million | Average ~250 employees/company |
+   DEBUG: 2026-02-20 23:28:55,933:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,934:      pdf_renderer.py:  470: printSegment: | Document uploads/day | 50,000 |
+   DEBUG: 2026-02-20 23:28:55,934:      pdf_renderer.py:  470: printSegment: Tax season peaks at 5-10x |
+   DEBUG: 2026-02-20 23:28:55,934:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,935:      pdf_renderer.py:  470: printSegment: | Avg document size | 2 MB | PDFs, images, scanned docs |
+   DEBUG: 2026-02-20 23:28:55,935:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,936:      pdf_renderer.py:  470: printSegment: | Internal audit reviewers |
+   DEBUG: 2026-02-20 23:28:55,937:      pdf_renderer.py:  470: printSegment: 200 | Across time zones, specialized teams |
+   DEBUG: 2026-02-20 23:28:55,937:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,938:      pdf_renderer.py:  470: printSegment: | Review SLA (standard) | 48 hours | From upload to final decision |
+   DEBUG: 2026-02-20 23:28:55,938:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,939:      pdf_renderer.py:  470: printSegment: |
+   DEBUG: 2026-02-20 23:28:55,939:      pdf_renderer.py:  470: printSegment: Review SLA (priority) | 4 hours | Compliance-critical documents |
+   DEBUG: 2026-02-20 23:28:55,940:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,941:      pdf_renderer.py:  470: printSegment: | Documents in system (1 year) | ~18 million |
+   DEBUG: 2026-02-20 23:28:55,941:      pdf_renderer.py:  470: printSegment: 50K/day × 365 |
+   DEBUG: 2026-02-20 23:28:55,941:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,942:      pdf_renderer.py:  470: printSegment: | Customer portal reads/day | 500,000 | Customers checking review status |
+   DEBUG: 2026-02-20 23:28:55,943:      pdf_renderer.py:  470: printSegment:  
+   DEBUG: 2026-02-20 23:28:55,944:      pdf_renderer.py:  470: printSegment: | Reviewer actions/day |
+   DEBUG: 2026-02-20 23:28:55,944:      pdf_renderer.py:  470: printSegment: 100,000 | Approve, reject, request-more-info |
+   DEBUG: 2026-02-20 23:28:55,945:      pdf_renderer.py:  470: printSegment: Document Structure
+   DEBUG: 2026-02-20 23:28:55,945:      pdf_renderer.py:  470: printSegment: document_review_system_design/
+   DEBUG: 2026-02-20 23:28:55,947:      pdf_renderer.py:  470: printSegment: ├── README.md                           # This file
+   DEBUG: 2026-02-20 23:28:55,955:      pdf_renderer.py:  470: printSegment: └── hld/
+   DEBUG: 2026-02-20 23:28:55,956:      pdf_renderer.py:  470: printSegment:     ├── 01-requirements-and-entities.md # Functional & Non-Functional
+   DEBUG: 2026-02-20 23:28:55,956:      pdf_renderer.py:  470: printSegment: Requirements
+   DEBUG: 2026-02-20 23:28:55,957:      pdf_renderer.py:  470: printSegment:     ├── 02-api-design.md                # RESTful API Specifications
+   DEBUG: 2026-02-20 23:28:55,958:      pdf_renderer.py:  470: printSegment:     ├── 03-basic-hld.md                 # Naive V1 Architecture
+   DEBUG: 2026-02-20 23:28:55,959:      pdf_renderer.py:  470: printSegment:     ├── 04-deep-dives.md                # All Deep Dives
+   DEBUG: 2026-02-20 23:28:55,960:      pdf_renderer.py:  470: printSegment:     └── 05-final-hld.md                 # Complete Optimized
+   DEBUG: 2026-02-20 23:28:55,960:      pdf_renderer.py:  470: printSegment: Architecture
+   DEBUG: 2026-02-20 23:28:55,961:      pdf_renderer.py:  470: printSegment: Reading Order
+   DEBUG: 2026-02-20 23:28:55,961:      pdf_renderer.py:  470: printSegment:  1 
+   DEBUG: 2026-02-20 23:28:55,962:      pdf_renderer.py:  470: printSegment: Start Here
+   DEBUG: 2026-02-20 23:28:55,963:      pdf_renderer.py:  470: printSegment:  → 
+   DEBUG: 2026-02-20 23:28:55,980:      pdf_renderer.py:  470: printSegment: Requirements 
+   DEBUG: 2026-02-20 23:28:55,983:      pdf_renderer.py:  470: printSegment: &
+   DEBUG: 2026-02-20 23:28:55,983:      pdf_renderer.py:  470: printSegment:  Entities

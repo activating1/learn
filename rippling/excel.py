@@ -43,7 +43,6 @@ class Cell(BaseModel):
         expression_items = [item.strip() for item in self.expression.split("+")]
 
         ans = 0
-        
 
         for item in expression_items:
             if not self.is_cell_constant(item):

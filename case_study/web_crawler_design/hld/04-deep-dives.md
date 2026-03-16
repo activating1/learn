@@ -470,4 +470,150 @@ Once a page is fetched, V1 never re-visits it:
 
 ---
 
+## Deep Dive 7: SQS vs Kafka for the Frontier Queue
+
+### The Problem
+
+The frontier queue sits between the URL scheduler and crawl workers. The queue technology choice has a direct impact on how well we can enforce per-domain politeness (robots.txt `crawl-delay`) without wasting worker compute.
+
+**SQS gives us for free:**
+- Automatic retries with exponential backoff
+- Dead Letter Queue (DLQ) for poison messages
+- Visibility timeout (message hidden while processing)
+- Zero operational overhead (fully managed)
+
+**But SQS has a fundamental limitation:** you cannot selectively consume messages. Workers pull whatever is next — no filtering by domain.
+
+### Why This Matters for Politeness
+
+`robots.txt` often specifies `crawl-delay` per domain — e.g., "only 1 request per 2 seconds." With SQS, a worker pulls blindly:
+
+```
+SQS Queue: [A.com/p1, B.com/p5, A.com/p2, A.com/p3, C.com/p1]
+
+Worker-1 pulls: A.com/p1  → processes, hits A.com
+Worker-2 pulls: B.com/p5  → processes, hits B.com
+Worker-3 pulls: A.com/p2  → Rate limit! A.com allows 1 req/2s
+                             Worker already pulled it. Now what?
+```
+
+Worker-3 has only bad options:
+
+1. **Re-enqueue with delay** — SQS supports up to 15 min delay. But the worker wasted a cycle: pull → parse domain → check rate limiter → decide "no" → push back.
+2. **Change visibility timeout** — Message reappears later, but the worker did work for nothing.
+3. **Hold and wait** — Worker blocks until the rate limit window resets. Async system becomes synchronous; worker sits idle instead of processing URLs from other domains.
+
+At scale (billions of URLs, millions of domains), this wasted compute adds up significantly.
+
+### Kafka with Domain-Based Partitioning
+
+Kafka's partition-by-key model maps directly to the crawler's politeness requirement:
+
+```
+Topic: url-frontier (partition key = domain)
+
+Partition 0 (hash of "A.com"):  [A.com/p1, A.com/p2, A.com/p3]
+Partition 1 (hash of "B.com"):  [B.com/p5, B.com/p8]
+Partition 2 (hash of "C.com"):  [C.com/p1, C.com/p4]
+```
+
+Each consumer in the consumer group owns a set of partitions, and therefore a set of domains:
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              Kafka Consumer Group: crawl-workers              │
+│                                                              │
+│  Consumer 1 (owns Partitions 0-99)                          │
+│  ┌────────────────────────────────────────────────────┐     │
+│  │  For each partition (= domain group):              │     │
+│  │  1. Read next URL                                  │     │
+│  │  2. Check local rate limiter for this domain       │     │
+│  │  3. Fetch page                                     │     │
+│  │  4. Sleep(crawl-delay) before next URL from        │     │
+│  │     same domain                                    │     │
+│  │  5. Commit offset                                  │     │
+│  │                                                    │     │
+│  │  Rate limiting is LOCAL — no Redis, no distributed │     │
+│  │  coordination. The partition guarantees all URLs    │     │
+│  │  for a domain flow through the same consumer.      │     │
+│  └────────────────────────────────────────────────────┘     │
+│                                                              │
+│  Consumer 2 (owns Partitions 100-199)                       │
+│  Consumer 3 (owns Partitions 200-299)                       │
+│  ...                                                         │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Zero wasted pulls** — every message a worker reads, it processes. The worker paces itself naturally.
+
+This is the modern equivalent of the classic Mercator-style back queues (Deep Dive 1) — Kafka partitions **are** the per-domain back queues.
+
+### If You Must Use SQS: The Scheduler Pattern
+
+When the org mandates SQS (AWS-heavy environment), the standard pattern adds a **scheduler layer** that pre-filters URLs by rate-limit eligibility:
+
+```
+┌──────────────────────┐
+│  URL Discovery        │    New URLs found by crawlers
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│  Raw URL Store        │    Bucketed by domain
+│  (DynamoDB / Redis)   │    Not a queue — a persistent store
+│                       │    e.g., ZSET per domain in Redis,
+│                       │    scored by priority
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│  Scheduler Service    │    Runs on a timer or event loop.
+│                       │    For each domain:
+│  (This is the key     │    1. Check crawl-delay from robots.txt cache
+│   added component)    │    2. Check last-fetch timestamp
+│                       │    3. If rate limit allows:
+│                       │       → Pop next URL → push to "ready" queue
+│                       │    4. If not: skip, revisit on next tick
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│  SQS "Ready" Queue    │    ONLY rate-limit-safe URLs land here
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│  Workers (just fetch) │    Every message is actionable.
+│                       │    No rate-limit checking needed.
+│                       │    Worker pulls → fetches → done.
+└──────────────────────┘
+```
+
+The scheduler acts as a **leaky bucket per domain**. Workers are kept dumb and efficient — they never pull a URL they can't process.
+
+**Tradeoff:** Extra service to build, scale, and maintain. The raw URL store adds complexity. But you keep SQS's built-in retries and DLQ.
+
+### Comparison
+
+| Concern | SQS (raw) | SQS + Scheduler | Kafka (partitioned) |
+|---------|-----------|-----------------|---------------------|
+| Per-domain rate limiting | Worker-side validation (wasteful) | Scheduler enforces (clean) | Consumer paces itself (natural) |
+| Wasted worker cycles | High — pull, check, push back | None | None |
+| Retries / DLQ | Built-in, zero config | Built-in | Manual (retry topics or error handling) |
+| Throughput | ~3K msg/s per queue | ~3K msg/s per queue | Millions/s per topic |
+| Operational overhead | Zero (managed) | Medium (scheduler + raw store) | Significant (Kafka cluster, unless MSK) |
+| Message replay | No — consumed = gone | No | Yes — re-read from any offset |
+| Ordering per domain | No guarantee | No guarantee | Guaranteed within partition |
+| Hot domain handling | N/A | Scheduler paces it | Need enough partitions + good hash |
+
+### When to Use Which
+
+- **SQS (raw)**: Small-scale crawlers (< 10K domains), politeness not critical, want zero ops overhead.
+- **SQS + Scheduler**: Medium scale, AWS-heavy org, need politeness but can't run Kafka.
+- **Kafka (partitioned by domain)**: Large-scale crawlers (millions of domains, billions of URLs). The natural choice — partitions map 1:1 to the back-queue concept from Mercator. Local rate limiting, zero wasted work, replay for bug recovery.
+
+For this web crawler design (5B pages, 50M+ domains), **Kafka with domain-based partitioning is the clear winner** — it eliminates the impedance mismatch between "pull any message" and "respect per-domain rate limits."
+
+---
+
 **Next** → [🏛️ Final HLD](05-final-hld.md)

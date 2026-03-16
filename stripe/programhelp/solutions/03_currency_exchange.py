@@ -96,31 +96,34 @@ class CurrencyConversionStrategy:
 
 
 class BestCurrencyConversionStrategy(CurrencyConversionStrategy):
-    def convert(self, from_curr, to_curr, currency_graph):
-        # Track best rate to reach each node
-        best_rate = defaultdict(float)  # default 0
-        best_rate[from_curr] = 1
-        
-        heap = [(-1, from_curr)]  # max-heap via negation
-        
-        while heap:
-            neg_rate, curr = heapq.heappop(heap)
-            rate = -neg_rate
-            
-            # Skip outdated entries (we found a better path already)
-            if rate < best_rate[curr]:
-                continue
-            
-            for neighbour, exchange_rate in currency_graph[curr]:
-                new_rate = rate * exchange_rate
-                # Only push if this is a BETTER rate
-                if new_rate > best_rate[neighbour]:
-                    best_rate[neighbour] = new_rate
-                    heapq.heappush(heap, (-new_rate, neighbour))
-        
-        if best_rate[to_curr] > 0:
-            return best_rate[to_curr]
-        raise Exception("Currency Conversion not possible")
+    def best_convert(self, from_currency: str, to_currency: str) -> Optional[float]:
+        if from_currency not in self.graph or to_currency not in self.graph:
+            return None
+        if from_currency == to_currency:
+            return 1.0
+
+        # best_rate[node] = maximum product rate from source to node
+        best_rate: dict[str, float] = defaultdict(lambda: 0.0)
+        best_rate[from_currency] = 1.0
+
+        # Collect all edges
+        edges = []
+        for u in self.graph:
+            for v, rate in self.graph[u]:
+                edges.append((u, v, rate))
+
+        # Relax V-1 times
+        num_currencies = len(self.graph)
+        for _ in range(num_currencies - 1):
+            updated = False
+            for u, v, rate in edges:
+                if best_rate[u] * rate > best_rate[v]:
+                    best_rate[v] = best_rate[u] * rate
+                    updated = True
+            if not updated:
+                break  # early exit, no more improvements
+
+        return best_rate[to_currency] if best_rate[to_currency] > 0 else None
 
 
 class CurrencyParser:

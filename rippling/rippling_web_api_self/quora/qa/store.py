@@ -9,7 +9,7 @@ class Question(BaseModel):
     id: int = Field(default_factory=lambda : next(Question._counter))
     title: str
     body: str
-    votes: int
+    votes: int = 0
 
     def to_dict(self):
         return self.model_dump(mode='json')
@@ -20,7 +20,7 @@ class Answer(BaseModel):
     id: int = Field(default_factory=lambda : next(Answer._counter))
     question: Question
     body: str
-    votes: int
+    votes: int = 0
 
     def to_dict(self):
         return self.model_dump(mode='json')
@@ -35,7 +35,7 @@ class InMemoryStore:
         if not cls._instance:
             with cls._lock:
                 if not cls._instance:
-                    cls._instance = super().__new__(*args, **kwargs)
+                    cls._instance = super().__new__(cls, *args, **kwargs)
 
         return cls._instance
 
@@ -53,7 +53,7 @@ class InMemoryStore:
         return question_obj.to_dict()
 
     def list_questions(self, sort_by=None):
-        questions: list = self.questions.values()
+        questions: list = list(self.questions.values())
         if sort_by == "upvotes":
             questions.sort(key=lambda x: x.votes, reverse=True)
         return [question.to_dict() for question in questions]

@@ -37,6 +37,34 @@ Related: LeetCode 399 - Evaluate Division
 from collections import defaultdict, deque
 from typing import Optional
 
+def best_convert(self, from_currency: str, to_currency: str) -> Optional[float]:
+    if from_currency not in self.graph or to_currency not in self.graph:
+        return None
+    if from_currency == to_currency:
+        return 1.0
+
+    # best_rate[node] = maximum product rate from source to node
+    best_rate: dict[str, float] = defaultdict(lambda: 0.0)
+    best_rate[from_currency] = 1.0
+
+    # Collect all edges
+    edges = []
+    for u in self.graph:
+        for v, rate in self.graph[u]:
+            edges.append((u, v, rate))
+
+    # Relax V-1 times
+    num_currencies = len(self.graph)
+    for _ in range(num_currencies - 1):
+        updated = False
+        for u, v, rate in edges:
+            if best_rate[u] * rate > best_rate[v]:
+                best_rate[v] = best_rate[u] * rate
+                updated = True
+        if not updated:
+            break  # early exit, no more improvements
+
+    return best_rate[to_currency] if best_rate[to_currency] > 0 else None
 
 class CurrencyConverter:
     """

@@ -119,6 +119,98 @@ class CrawlScheduler:
 | Failure handling | Full stop | Single source retry |
 | Rate limiting | None | Per-domain queues |
 
+### Why Kafka over SQS for the Crawl-Tasks Queue?
+
+A natural question is: why use Kafka here instead of SQS? SQS gives you automatic retries, exponential backoff, and DLQ out of the box. The answer comes down to **per-domain politeness and rate limiting**.
+
+#### The Problem with SQS for Crawling
+
+`robots.txt` specifies a `crawl-delay` per domain — e.g., "only 1 request per 2 seconds to cnn.com." With SQS, workers pull messages blindly — you have no control over **which** message arrives next:
+
+```
+SQS Queue: [cnn.com/p1, bbc.com/p5, cnn.com/p2, cnn.com/p3, reuters.com/p1]
+
+Worker-1 pulls: cnn.com/p1  → processes it, hits cnn.com
+Worker-2 pulls: bbc.com/p5  → processes it, hits bbc.com
+Worker-3 pulls: cnn.com/p2  → Rate limit! cnn.com allows 1 req/2s
+                               Worker already pulled it. Now what?
+```
+
+Worker-3 has only bad options:
+1. **Re-enqueue with delay** — wasted a worker cycle (pull → check → push back)
+2. **Change visibility timeout** — message reappears later, but worker did work for nothing
+3. **Hold and wait** — worker blocks, becomes idle, can't process other domains
+
+All three waste compute. At scale (50K+ sources), this becomes significant.
+
+#### Why Kafka Solves This
+
+Kafka's key-based partitioning maps directly to the crawling problem:
+
+```
+Kafka Topic: crawl-tasks (partitioned by domain)
+
+Partition 0 (hash of "cnn.com"):     [cnn.com/p1, cnn.com/p2, cnn.com/p3]
+Partition 1 (hash of "bbc.com"):     [bbc.com/p5, bbc.com/p8]
+Partition 2 (hash of "reuters.com"): [reuters.com/p1, reuters.com/p4]
+```
+
+Each consumer in the consumer group owns a set of partitions (= set of domains):
+- Consumer for Partition 0 knows it handles `cnn.com`
+- Reads `robots.txt` once, caches `crawl-delay: 2s`
+- Processes `cnn.com/p1`, sleeps 2s, processes `cnn.com/p2`, etc.
+- Rate limiting is **local** — no distributed coordination needed
+- **Zero wasted pulls** — every message it reads, it will process
+
+#### If You Must Use SQS: The Scheduler Pattern
+
+If the org is AWS-heavy and SQS is preferred, the standard approach adds a **scheduler layer**:
+
+```
+┌──────────────────────┐
+│  URL Discovery        │
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│  Raw URL Store        │    Bucketed by domain
+│  (DynamoDB / Redis)   │    Not a queue — a persistent store
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│  Scheduler Service    │    For each domain:
+│                       │    • Check crawl-delay / rate limit
+│                       │    • If allowed → push URL to "ready" SQS queue
+│                       │    • If not → skip, revisit later
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│  SQS "Ready" Queue    │    Only rate-limit-safe URLs land here
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│  Workers (just fetch) │    Every message is safe to process
+└──────────────────────┘
+```
+
+The scheduler acts as a **leaky bucket per domain**. Workers never see a URL they can't process, so there's no wasted bandwidth. The tradeoff is an extra service to build and operate.
+
+#### Comparison
+
+| Concern | SQS (raw) | SQS + Scheduler | Kafka (partitioned by domain) |
+|---------|-----------|-----------------|-------------------------------|
+| Per-domain rate limiting | Worker-side validation (wasteful) | Scheduler enforces (clean) | Consumer paces itself (natural) |
+| Retries / DLQ | Built-in | Built-in | Manual (retry topics) |
+| Operational overhead | Zero | Medium (scheduler service) | Significant (Kafka cluster) |
+| Wasted worker cycles | High | None | None |
+| Throughput | ~3K msg/s per queue | ~3K msg/s per queue | Millions/s per topic |
+| Message replay | No | No | Yes (re-read from any offset) |
+
+For a news aggregator with 50K sources, Kafka is the right default — it naturally maps domain-based politeness to partition-based consumption with zero wasted work.
+
 ---
 
 ## Deep Dive 2: Deduplication & Article Clustering
