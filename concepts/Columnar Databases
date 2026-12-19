@@ -1,0 +1,150 @@
+# Columnar Databases: Complete Deep-Dive Notes
+
+---
+
+## 1. The Core Idea: Row vs. Column Storage
+
+A **column-oriented (columnar) database** (e.g., ClickHouse, BigQuery, Snowflake, Redshift) stores data **by column** instead of **by row**.
+
+Imagine a simple `Employees` table:
+
+* **Row-based (Traditional SQL):** Writes one complete record after another on disk.
+`[1, Alice, 50000] [2, Bob, 60000]`
+* **Column-based (Columnar):** Groups all values of the same column together on disk.
+`[1, 2] [Alice, Bob] [50000, 60000]`
+
+**How you query it:** You still write standard SQL (`SELECT AVG(Salary) FROM Employees;`). The difference is **under the hood**—a columnar DB jumps straight to the `Salary` data and completely ignores `ID` and `Name`.
+
+---
+
+## 2. How It Handles Millions of Rows (Row Groups)
+
+A columnar DB does **not** shove 10 million salaries into one giant, endless row or file (which would crash memory).
+
+Instead, it chops the 10 million rows into smaller batches called **Row Groups** (or **Parts**)—for example, **100,000 rows per batch**.
+
+Inside each Row Group, it creates separate, tightly packed chunks for each column and applies two major optimizations:
+
+1. **Heavy Compression:** Because every value in a column has the exact same data type (all numbers, all dates, or repeated strings), compression shrinks data by **5x to 10x**.
+2. **Zone Maps (Sticky Notes):** The database writes a tiny summary on the outside of each chunk—like `Min: $40k, Max: $85k`. If your query asks for salaries `> $100k`, the engine reads the sticky note and **skips the entire chunk without ever opening it**.
+
+---
+
+## 3. PostgreSQL vs. DynamoDB vs. Columnar DB
+
+### PostgreSQL (Row-Based SQL — *The Filing Cabinet*)
+
+* **How it stores data:** Organizes disk into **8 KB Pages** (drawers). Each drawer holds complete employee folders (ID, Name, Address, Salary stapled together).
+* **How it finds data:** Uses a **B-Tree Index** at the front desk to walk straight to the exact drawer in milliseconds.
+* **Best for:** Everyday app operations (OLTP)—fetching a user profile, updating an order, joining tables.
+* **Weakness:** Analytics. To average 10 million salaries, it must open every drawer and drag out all 10 million Names and Addresses just to read the Salaries.
+
+### DynamoDB (Key-Value NoSQL — *The Giant Locker Room*)
+
+* **How it stores data:** Millions of numbered lockers spread across many servers. Each item is a flexible JSON bag accessed via a **Partition Key** (e.g., `Employee_ID`).
+* **How it finds data:** Runs the Partition Key through a **Hash function** to instantly locate the exact server and locker.
+* **Best for:** Massive-scale, predictable millisecond lookups by ID (shopping carts, sessions, leaderboards).
+* **Weakness:** Ad-hoc analytics. Finding the average salary requires opening every locker one by one (**Full Table Scan**), which is slow and expensive.
+
+### Columnar DB (*The Batch-Packed Warehouse*)
+
+* **How it stores data:** Immutable Row Groups split into compressed, column-only chunks with Min/Max metadata.
+* **Best for:** Heavy analytics (OLAP), dashboards, and aggregations (`SUM`, `AVG`, `GROUP BY`) over billions of rows.
+* **Weakness:** Updating or deleting a single row (since one user's data is scattered across compressed column chunks).
+
+---
+
+## 4. Low-Level Raw File Storage (Byte-by-Byte Example)
+
+Consider this 4-row `Orders` table:
+
+| order_id | country | amount |
+| --- | --- | --- |
+| 101 | IN | 500 |
+| 102 | IN | 500 |
+| 103 | US | 200 |
+| 104 | IN | 800 |
+
+Modern columnar engines write **immutable (read-only) files** to disk (e.g., `part_001.col`). Inside this file, the raw bytes are laid out in two parts: **Column Chunks** and a **Footer**.
+
+### A. The Raw Column Chunks (Encoded & Compressed)
+
+* **Bytes `0–15` (`order_id`) — Delta Encoding:** Stores the first number and only the *differences* between consecutive numbers:
+`[101, +1, +1, +1]`
+* **Bytes `16–30` (`country`) — Dictionary Encoding:** Maps repeated text to tiny integers (`0 = "IN"`, `1 = "US"`):
+`Dict: {0:"IN", 1:"US"} | Data: [0, 0, 1, 0]`
+* **Bytes `31–50` (`amount`) — Run-Length Encoding (RLE):** Collapses consecutive repeats into `(value, count)` pairs:
+`[(500, count:2), (200, count:1), (800, count:1)]`
+
+*Key Detail:* **No Row IDs are stored.** Row 2 (`103, US, 200`) is simply **Position 2** across all three column chunks.
+
+### B. The File Footer (Bytes `51–100`)
+
+Written at the very end of the file, acting as a map:
+
+* **Byte Offsets:** Exact start/end byte of each column (`order_id: 0–15`, `country: 16–30`, `amount: 31–50`).
+* **Zone Maps (Min/Max):** `order_id` (`101–104`), `amount` (`200–800`).
+
+*(Some engines like ClickHouse store each column in its own physical file like `amount.bin` with a separate index file, but the mechanics are identical.)*
+
+---
+
+## 5. End-to-End Flow: Querying & Retrieval
+
+### Case A: Analytical Query (Fast Path)
+
+```sql
+SELECT SUM(amount) FROM Orders WHERE country = 'IN';
+
+```
+
+1. **Read Footer:** Engine jumps to the end of `part_001.col` to read byte offsets and Min/Max stats.
+2. **Column Pruning:** Completely skips `order_id` (Bytes `0–15`)—never even reads it from disk.
+3. **Scan & Filter `country`:** Seeks to Bytes `16–30`, looks up `"IN" = 0` in the dictionary, and scans `[0, 0, 1, 0]`.
+4. **Build Bitmask:** Creates a tiny mask in CPU memory marking matching positions:
+`Bitmask: [1, 1, 0, 1]` *(Positions 0, 1, and 3 match).*
+5. **Late Materialization:** Seeks to `amount` (Bytes `31–50`), decodes it, and pulls only Positions 0, 1, and 3 (`500, 500, 800`).
+6. **Vectorized Math (SIMD):** The CPU adds contiguous arrays of numbers in parallel in a single clock cycle, returning **`1800`**.
+
+### Case B: Point Lookup (Slow Path)
+
+```sql
+SELECT * FROM Orders WHERE order_id = 103;
+
+```
+
+1. **Zone Map Check:** Footer says `order_id` is `101–104`, so `103` might be here. (If searching `999`, it skips the entire file).
+2. **Find Position:** Reads Bytes `0–15`, decodes deltas, finds `103` at **Position 2**.
+3. **Row Reconstruction:** Because of `SELECT *`, the engine must perform separate disk seeks to `country` (Position 2 → `"US"`) and `amount` (Position 2 → `200`) and stitch them together. Doing this for thousands of random lookups is much slower than PostgreSQL.
+
+---
+
+## 6. End-to-End Flow: Insertion (Writes)
+
+Because `part_001.col` is compressed and immutable, you **cannot** insert 1 row directly into it. Instead, columnar DBs use an **LSM-Tree** write path:
+
+1. **Write-Ahead Log (WAL):** Incoming row `(105, 'UK', 300)` is first appended to a simple, uncompressed log on disk for crash safety.
+2. **In-Memory Buffer (MemTable):** The row is stored in RAM while thousands of other incoming rows accumulate.
+3. **Flush to Disk:** Once RAM hits a threshold (e.g., 64 MB or 100k rows), the engine **sorts** the rows, splits them into columns, compresses each chunk, and writes a **brand-new immutable file** (`part_002.col`).
+4. **Background Compaction:** Periodically, a background worker merges many small files (`part_001`, `part_002`, `part_003`) into one large, sorted, optimized file (`part_004.col`) and deletes the old small ones.
+
+---
+
+## 7. End-to-End Flow: Deletion & Updates
+
+Because data files are **immutable**, you cannot erase a row from the middle of `part_001.col`.
+
+1. **Write a Tombstone (Delete Bitmap):** Running `DELETE FROM Orders WHERE order_id = 103;` does **not** touch `part_001.col`. It writes a tiny separate file saying:
+`part_001.col -> Position 2 is DELETED`
+2. **Read-Time Filtering:** Future queries read `part_001.col` alongside the Delete Bitmap and automatically hide Position 2 from the results.
+3. **Physical Cleanup (Compaction):** The bytes are only physically removed during the next **Background Compaction**, which rewrites `part_001.col` into a new file *without* Position 2 and deletes the old file.
+
+*How **UPDATE** works:* It is simply a **DELETE** (Tombstone on the old row) + an **INSERT** (new row into the RAM buffer).
+
+---
+
+## 8. Quick Summary: When to Use What
+
+* **Use Columnar DB** when running analytics, dashboards, log analysis, or aggregating millions/billions of rows across a few columns.
+* **Use Row-Based SQL (Postgres)** when your live app needs fast single-row reads, frequent updates/deletes, and strict ACID transactions.
+* **Use Key-Value NoSQL (DynamoDB)** when you need massive horizontal scale and millisecond lookups by a known ID.
